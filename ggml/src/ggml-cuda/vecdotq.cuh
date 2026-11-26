@@ -607,11 +607,16 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
         const int v  = get_int_b4(bq8_1_chunk->qs, j*2+1);
 
 #if defined(GGML_USE_HIP)
-        const uint32_t qx_indices = (q & 0x03) | ((q & 0x0C) << 6) | ((q & 0x30) << 12) | ((q & 0xC0) << 18);
-        const uint32_t qy_bits    = q >> 8;
-        const uint32_t qy_indices = (qy_bits & 0x03) | ((qy_bits & 0x0C) << 6) | ((qy_bits & 0x30) << 12) | ((qy_bits & 0xC0) << 18);
-        const int      qx         = ggml_hip_perm(0x020100FF, 0x020100FF, qx_indices);
-        const int      qy         = ggml_hip_perm(0x020100FF, 0x020100FF, qy_indices);
+        // Spread the four 2-bit codes of each byte to byte lanes in two shift/mask steps (as in the PrismML fork's
+        // q2_0_symbols4_hip), then map codes to {-1, 0, 1, 2} with one v_perm_b32.
+        const uint32_t bx = (uint32_t) q & 0xFFu;
+        const uint32_t by = ((uint32_t) q >> 8) & 0xFFu;
+        const uint32_t yx = (bx & 0x33u) | ((bx & 0xCCu) << 6);
+        const uint32_t yy = (by & 0x33u) | ((by & 0xCCu) << 6);
+        const uint32_t qx_indices = (yx & 0x0303u) | ((yx & 0x3030u) << 12);
+        const uint32_t qy_indices = (yy & 0x0303u) | ((yy & 0x3030u) << 12);
+        const int qx = ggml_hip_perm(0x020100FF, 0x020100FF, qx_indices);
+        const int qy = ggml_hip_perm(0x020100FF, 0x020100FF, qy_indices);
 #else
         // unpack even and odd crumbs into byte values
         const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
