@@ -13,7 +13,7 @@
 
 #include <type_traits>
 
-// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
+// mul_mat_q_few uses the int8 MMA fragment layout and cp.async for NVIDIA. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
 using namespace ggml_cuda_mma;
@@ -696,38 +696,6 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
     }
 }
 
-// Writes the sums of a warp to dst, a tensor of type type_dst. Without has_ids, dst points to the sample and channel of the block.
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, ggml_type type_dst>
-static __device__ __forceinline__ void mmq_few_write_back(
-        const float (&sum)[nmt][ncg][4], ggml_cuda_float_type_t<type_dst> * dst, const int row0, const int nrows_x, const int ncols,
-        const int ncols_dst, const int stride_col_dst, const int stride_channel_dst, const int * pair, const float * y_scale, const float scale_x) {
-    typedef ggml_cuda_float_type_t<type_dst> dst_t;
-#pragma unroll
-    for (int m = 0; m < nmt; ++m) {
-#pragma unroll
-        for (int c = 0; c < ncg; ++c) {
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int i = row0 + MMQ_FEW_NROWS*m + tile<16, 8, int>::get_i(l);
-                const int j = c*MMQ_FEW_NCOLS + tile<16, 8, int>::get_j(l);
-                if (i < nrows_x && j < ncols) {
-                    if constexpr (has_ids) {
-                        const int e = pair[2 + j]; // token*n_expert_used + slot
-                        dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(sum[m][c][l]);
-                    } else if constexpr (type == GGML_TYPE_NVFP4) {
-                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>((fp4 ? y_scale[j]*scale_x : scale_x)*sum[m][c][l]);
-                    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
-                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(scale_x*sum[m][c][l]);
-                    } else {
-                        dst[int64_t(j)*stride_col_dst + i] = ggml_cuda_cast<dst_t>(sum[m][c][l]);
-                    }
-                }
-            }
-        }
-    }
-    GGML_UNUSED_VARS(ncols_dst, stride_channel_dst, pair, y_scale, scale_x);
-}
-
 #endif // defined(CP_ASYNC_AVAILABLE)
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
@@ -736,6 +704,7 @@ template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
+        const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
@@ -790,6 +759,7 @@ static __global__ void mul_mat_q_few(
     } else {
         x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
         offset_dst = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+        dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     }
     const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*y_int4;
 
@@ -970,7 +940,25 @@ static __global__ void mul_mat_q_few(
             __trap(); // the host code allows F32 and BF16 results only
 #pragma unroll
 #pragma unroll
+        for (int c = 0; c < ncg; ++c) {
 #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int i = row0 + MMQ_FEW_NROWS*m + tile<16, 8, int>::get_i(l);
+                const int j = c*MMQ_FEW_NCOLS + tile<16, 8, int>::get_j(l);
+                if (i < nrows_x && j < ncols) {
+                    if constexpr (has_ids) {
+                        const int e = pair[2 + j]; // token*n_expert_used + slot
+                        dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = sum[m][c][l];
+                    } else if constexpr (type == GGML_TYPE_NVFP4) {
+                        dst[int64_t(j)*stride_col_dst + i] = (fp4 ? y_scale[j]*scale_x : scale_x)*sum[m][c][l];
+                    } else if constexpr (type == GGML_TYPE_F8_E4M3) {
+                        dst[int64_t(j)*stride_col_dst + i] = scale_x*sum[m][c][l];
+                    } else {
+                        dst[int64_t(j)*stride_col_dst + i] = sum[m][c][l];
+                    }
+                }
+            }
+        }
     }
 #else
     GGML_UNUSED_VARS(x, y_ptr, y_scale, x_scale, dst, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
@@ -1353,12 +1341,11 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
-    const size_t ts_dst = ggml_type_size(dst->type);
     ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
-        (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
-        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
-        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
-        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
+        (const char *) src0->data, src1_q, y_scale, x_scale, (float *) dst->data,
+        nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
+        (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
+        (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), x_is_constant, pairs);
 }
 
 static int mmq_few_ncg(const int64_t ncols) {
@@ -1503,6 +1490,7 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     }
 }
 
+
 // NVFP4: whether src1 is 4-bit (the native FP4 MMA) or 8-bit.
 // 8-bit unless 4-bit is requested (GGML_CUDA_MMQ_PREC=q4 or by the graph): few-row batches are decode batches (one or more sequences,
 // draft tokens), whose precision should not depend on how many tokens are in the batch. 4-bit src1 changes the results much more.
@@ -1518,17 +1506,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT( dst->type == GGML_TYPE_F32);
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
-    GGML_ASSERT(nb0  == ggml_type_size(dst->type));
+    GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(ne00 % QK_K == 0);
-
-    if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
-        GGML_ASSERT(!ids && !fusion);
-        ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
-        return;
-    }
 
     // fusion: only the scale of an NVFP4 or F8_E4M3 src0
     const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
@@ -1544,6 +1526,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int cc     = ggml_cuda_info().devices[ctx.device].cc;
     const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
+    if (mmq_few_use_wmma(cc)) {
+        GGML_ASSERT(!ids && !fusion);
+        ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
+        return;
+    }
 
     if (src0->type == GGML_TYPE_F8_E4M3) {
         GGML_ASSERT(!ids);
@@ -1590,7 +1577,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
         quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
             ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max,
-            dst->data, ne0, nb1/nb0, nb2/nb0, dst->type, stream);
+            (float *) dst->data, ne0, nb1/sizeof(float), nb2/sizeof(float), dst->type, stream);
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
@@ -1644,7 +1631,12 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 #endif // GGML_CUDA_FORCE_CUBLAS
 
     if (mmq_few_use_wmma(cc)) {
-        return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
+        // Only the 9..16-column class: the 1..8-column decode/verify band stays on the single MMVQ arm.
+        if (has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K) {
+            return 0;
+        }
+        const int min_cols = mmq_few_wmma_ncols_range(type, cc).x;
+        return min_cols < 9 ? 9 : min_cols;
     }
 
     // NVIDIA Ampere to Blackwell
