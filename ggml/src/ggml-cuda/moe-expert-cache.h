@@ -145,6 +145,29 @@ bool moe_cache_source_pageable(const void * p);
 // call for every host-to-device upload.
 bool moe_cache_upload_pageable(void * dst, const void * src_host, size_t size, void * stream, int device);
 
+// Prefill zero-copy L1 hot experts (`MOE_PREFILL_ZERO_COPY_L1=1`, default on, 0 disables).
+// When prefill staging (`moe_cache_stage_used_table`, `moe_cache_stage_table`, or `moe_cache_gather_host`)
+// stages an eligible table whose L1 arena holds hot experts, it skips the VRAM-to-VRAM D2D copies of those
+// L1-resident experts into `dst` and registers `(device, dst)` with the immutable L1 arena + per-expert slot
+// map (`prs_dev`: >= 0 arena slot, < 0 read from staged `dst`).
+// `moe_cache_has_prefill_l1_staged()` is a lock-free atomic fast-path check (zero mutex overhead when
+// inactive).  `moe_cache_get_prefill_l1()` resolves `(arena, prs_dev, prs_slots, expert_stride)` for
+// MMQ and MMB routed GEMM / GLU consumers.  `moe_cache_materialize_prefill_l1()` fills any skipped L1 slots
+// into `dst` on `stream` before an unsupported consumer or D2D drain reads `dst`, guaranteeing 0 possibility
+// of uninitialized reads on fallback paths or other architectures.
+struct moe_cache_l1_src {
+    const char *    arena;
+    const int32_t * prs;
+    int             slots;
+    size_t          stride;
+};
+bool moe_cache_has_prefill_l1_staged();
+bool moe_cache_get_prefill_l1(const struct ggml_tensor * weight_cpy, int device,
+                              const void ** arena_out, const int32_t ** prs_dev_out,
+                              int * prs_slots_out, size_t * expert_stride_out,
+                              bool count_hit = true);
+void moe_cache_materialize_prefill_l1(const void * weight_data, int device, void * stream);
+
 // Fill a whole-table staging copy from the expert-cache arena (the
 // immutable prefill residency snapshot) + the pinned host master, instead of re-uploading every expert
 // over PCIe.  `host_src`/`offset` identify a registered table; `width`/`stride_src`/`n_copies` are the
