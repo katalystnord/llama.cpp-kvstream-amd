@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-weighted-reduction.h"
 
 #include <algorithm>
 #include <cassert>
@@ -174,9 +175,11 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_event_t simple_ev = ggml_backend_event_new(simple_dev);
         if (simple_ev == nullptr) {
+            for (ggml_backend_event_t e : ev_ctx->simple_events) {
                 ggml_backend_event_free(e);
             delete ev_ctx;
             return nullptr;
+        }
         ev_ctx->simple_events.push_back(simple_ev);
     }
     return new ggml_backend_event{dev, ev_ctx};
@@ -273,8 +276,15 @@ static bool ggml_backend_meta_device_supports_buft(ggml_backend_dev_t dev, ggml_
     return true;
 }
 
+// wip/flash-next-prefill: the transport region's hooks, forwarded to the simple devices for the same reason as
+// the narrow-2 ones below -- the meta device owns no slab of its own.  This is LOAD-BEARING, not tidiness: the
+// ARM (`slab_stage_set`) is what makes a device's slab carve the region for a wide pass (and re-carve it after
+// the prefill -> decode release).  Dropped on the meta device, every device's region stays uncarved on a
+// `-sm tensor` split, so the Meta backend's per-device ring is refused at every fill and the split can only
+// gather or take the serial upload.
     ggml_backend_meta_device_context * ctx = (ggml_backend_meta_device_context *) dev->context;
         ggml_backend_dev_slab_stage_set(d, arm);
+}
 
 static size_t ggml_backend_meta_device_slab_stage_region(ggml_backend_dev_t dev) {
     // the LARGEST child region: the context only asks "is anything carved?" (to decide a layout drop), and any
@@ -552,6 +562,9 @@ static size_t ggml_backend_meta_buffer_type_get_compute_margin_pct(ggml_backend_
     return margin_pct == SIZE_MAX ? 0 : margin_pct;
 }
 
+static size_t ggml_backend_meta_buffer_type_get_compute_chunk_bytes(ggml_backend_buffer_type_t buft) {
+    // Same conservative aggregation as the margin above: the one meta allocation is split across the
+    // constituents, so use a chunk size only when every constituent agrees on one.
     for (size_t i = 0; i < n_simple_bufts; i++) {
         if (c == 0) {
             return 0;
