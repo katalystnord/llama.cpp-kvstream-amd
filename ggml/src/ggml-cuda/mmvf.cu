@@ -389,9 +389,15 @@ static __global__ void mul_mat_vec_f(
     if constexpr (batched_reduce) {
         __shared__ float buf_cols[ncols_dst][warp_size];
 #pragma unroll
-    for (int j = 0; j < ncols_dst; ++j) {
+        for (int j = 0; j < ncols_dst; ++j) {
             // only lane 0 of each warp's butterfly reaches the shared slot (upstream's ec3dac264 lane-0
             // capability, applied to the delivery's batched exchange), so one write per warp
+            sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+            if (tid % warp_size == 0) {
+                buf_cols[j][tid/warp_size] = sumf[j];
+            }
+        }
+        __syncthreads();
         if (tid < warp_size) {
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -401,6 +407,7 @@ static __global__ void mul_mat_vec_f(
         }
     }
 #pragma unroll
+    for (int j = 0; j < (batched_reduce ? 0 : ncols_dst); ++j) {
         sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
 
         if constexpr (has_fusion) {
@@ -1649,6 +1656,7 @@ int ggml_cuda_gate_beta_bf16_try_fuse(ggml_backend_cuda_context & ctx, const ggm
             ggml_cuda_op_mul_mat_use_fwht(alpha_w) || ggml_cuda_op_mul_mat_use_fwht(beta_w) ||
             // D105/T-33: the beta arm reads src1 as scalar floats
             y->type != GGML_TYPE_F32 ||
+            !ggml_cuda_should_use_mmvf(wa, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false) ||
             !ggml_cuda_should_use_mmvf(wb, y->type, cc, warp_size, y->ne[1], /*mul_mat_id =*/ false)) {
         return 0;
     }
