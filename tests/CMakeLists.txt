@@ -185,6 +185,7 @@ llama_build(test-logits-width-probe.cpp)
 # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
+llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
