@@ -977,6 +977,99 @@ static bool ggml_cuda_mul_mat_tiny_k(ggml_backend_cuda_context & ctx, const ggml
     return true;
 }
 
+// NemoChonk hyper-connection write and the read after it (ggml_cuda_hc_write_try_fuse, ggml-cuda-try-fuse.cu), per
+// column n of the n_stream = M streams:
+//   B[m] = w[m]*u[n] (the K = 1 update product), A[m] = sum_k mix[k, m]*s[k, n] (the K = M stream mix),
+//   out[m, n] = B[m] + A[m] in the ADD's operand order, and, with a read, c[n] = sum_k r[k]*out[k, n].
+// Every product and sum is the tiny-K kernel's (mul_mat_tiny_k_f32: an FMA chain from +0 over ascending k) and
+// k_bin_bcast's (one rounded add), written with fmaf / __fadd_rn so nothing is contracted across them.
+template <int M>
+static __global__ void hc_write_f32(
+        const float * __restrict__ w, const int64_t sw, const float * u, const int64_t su,
+        const float * __restrict__ mix, const int64_t smix, const float * __restrict__ s, const int64_t ss,
+        float * __restrict__ out, const int64_t so, const bool b_first,
+        const float * __restrict__ r, float * c, const int64_t sc, const int64_t N) {   // c may be u (same layout)
+    const int64_t n = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (n >= N) {
+        return;
+    }
+    float sk[M];
+#pragma unroll
+    for (int k = 0; k < M; ++k) {
+        sk[k] = s[n*ss + k];
+    }
+    const float un = u[n*su];
+    float o[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float b = fmaf(w[m*sw], un, 0.0f);
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < M; ++k) {
+            a = fmaf(mix[m*smix + k], sk[k], a);
+        }
+        o[m] = b_first ? __fadd_rn(b, a) : __fadd_rn(a, b);
+        out[n*so + m] = o[m];
+    }
+    if (c != nullptr) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < M; ++k) {
+            acc = fmaf(r[k], o[k], acc);
+        }
+        c[n*sc] = acc;
+    }
+}
+
+static std::atomic<long long> g_hc_write_launches[GGML_CUDA_MAX_DEVICES], g_hc_write_reads[GGML_CUDA_MAX_DEVICES];
+
+static void ggml_cuda_hc_write_report() {
+    if (getenv("GGML_CUDA_GDN_EPI_LOG") == nullptr) {
+        return;
+    }
+    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+        fprintf(stderr, "ggml_cuda_hc_write: device %d: %lld fused writes, %lld with the read\n", d,
+                (long long) g_hc_write_launches[d].load(), (long long) g_hc_write_reads[d].load());
+    }
+}
+
+// B = w x u (MUL_MAT, src0 [1, M]), A = mix x s (MUL_MAT, src0 [M, M]), add = B + A or A + B, c = r x add or nullptr;
+// the caller (ggml_cuda_hc_write_try_fuse) checked shapes, strides, uses and overlaps.
+void ggml_cuda_hc_write(ggml_backend_cuda_context & ctx, const ggml_tensor * B, const ggml_tensor * A, ggml_tensor * add,
+        const ggml_tensor * c) {
+    static const bool armed = [] { atexit(ggml_cuda_hc_write_report); return true; }();
+    (void) armed;
+    const int     M  = (int) A->ne[0];
+    const int64_t N  = A->ne[1];
+    const bool    bf = add->src[0] == B;
+    if (g_hc_write_launches[ctx.device]++ == 0) {
+        GGML_LOG_INFO("%s: device %d: first fused hyper-connection write (M %d, N %lld%s)\n", __func__, ctx.device, M,
+                (long long) N, c ? ", with the read" : "");
+    }
+    if (c) {
+        g_hc_write_reads[ctx.device]++;
+    }
+    const float * w   = (const float *) B->src[0]->data;
+    const float * u   = (const float *) B->src[1]->data;
+    const float * mix = (const float *) A->src[0]->data;
+    const float * s   = (const float *) A->src[1]->data;
+    const int64_t sw = B->src[0]->nb[1] / sizeof(float), su = B->src[1]->nb[1] / sizeof(float);
+    const int64_t smix = A->src[0]->nb[1] / sizeof(float), ss = A->src[1]->nb[1] / sizeof(float);
+    const int64_t so = add->nb[1] / sizeof(float);
+    const float * r  = c ? (const float *) c->src[0]->data : nullptr;
+    float *       cd = c ? (float *) c->data : nullptr;
+    const int64_t sc = c ? c->nb[1] / sizeof(float) : 0;
+    const dim3 block(256);
+    const dim3 grid((unsigned) ((N + 255) / 256));
+    cudaStream_t st = ctx.stream();
+    float * o = (float *) add->data;
+    switch (M) {
+        case 1: hc_write_f32<1><<<grid, block, 0, st>>>(w, sw, u, su, mix, smix, s, ss, o, so, bf, r, cd, sc, N); break;
+        default: hc_write_f32<3><<<grid, block, 0, st>>>(w, sw, u, su, mix, smix, s, ss, o, so, bf, r, cd, sc, N); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // BF16 results run through the established F32 kernels and convert once at the end (univariate
     // per-kernel BF16 stores are NVIDIA-only upstream; on HIP this keeps every delivery kernel intact
