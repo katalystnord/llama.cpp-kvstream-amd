@@ -15,7 +15,9 @@ struct llama_cparams {
     uint32_t n_seq_max;
     uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
     bool     n_rs_seq_draft_cap = false; // the rollback window is a hard draft cap (NemoChonk under tensor split: llama_n_rs_seq_draft_cap)
-    bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
+    bool     rs_replay;       // rollback replays the kept pending tokens (one state plane; n_rs_seq + 1 per seq)
+                              // (off by default in this delivery: D102 option 1 keeps the snapshot engine live,
+                              //  the replay engine is reachable through LLAMA_RS_REPLAY=1, TODO #401)
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
     int32_t  n_threads;       // number of threads to use for generation

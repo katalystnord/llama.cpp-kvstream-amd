@@ -357,6 +357,7 @@ struct table_t {
     bool        dr_pool_ok  = false;
     const void * dr_pool_ptr = nullptr;      // sub-mirror L2 pool pointer + generation reflected in dr_map_dev
     uint64_t     dr_pool_gen = 0;
+    const void * dr_last_ids    = nullptr;   // routing buffer and stream of the last take-over: a sibling joins a launch
     void *       dr_last_stream = nullptr;   // only when both match, so a launch never touches another context's table
 
     // Prefill residency snapshot (PRS): a small device copy of
@@ -1493,6 +1494,7 @@ std::string                         g_heat_path;
 std::string                         g_heat_path_fallback;   // used when the model dir is read-only
 bool                                g_heat_path_set   = false;
 bool                                g_heat_write_ok   = false; // the chosen sidecar was probed writable
+bool                                g_heat_frozen     = false; // load-only: the map is read-only, never overwritten
 bool                                g_heat_dead       = false; // too many soft-fails: off for this session
 int                                 g_heat_fails      = 0;
 int                                 g_heat_max_fails  = 3;
@@ -7375,6 +7377,7 @@ static void heat_map_open_locked(const char * model_path) {
         g_heat_path     = std::string(env_dir) + "/" + base_name + ".moe-heatmap";
         g_heat_write_ok = access(env_dir, W_OK) == 0;
     } else if (g_heat_frozen) {
+        g_heat_path     = primary;   // MOE_EXPERT_HEATMAP=load: load + seed, never write
         g_heat_write_ok = false;
     } else if (primary_readable && access(primary.c_str(), W_OK) != 0) {
         // A read-only heat map IS the freeze signal: load and seed from it, never overwrite it, and do
@@ -9797,6 +9800,8 @@ static bool residency_audit_locked(int device) {
         }
         all += (int64_t) t.n_experts * (int64_t) t.expert_bytes;
     }
+    const int64_t cov_m = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all_m = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (cov != cov_m || all != all_m) {
         GGML_LOG_WARN("%s: dev=%d: the residency mirrors drifted from the table set (covered %.1f vs %.1f MiB, "
                       "host %.1f vs %.1f MiB) -- a `t.slots`/registration change is missing its accounting\n",
@@ -9883,6 +9888,9 @@ int64_t moe_cache_resident_bytes(int device) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
         return 0;
     }
+    return g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+}
+
 bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t * gather_read) {
     if (gather_read != nullptr) {
         *gather_read = moe_cache_gather_read(device);
@@ -9896,6 +9904,8 @@ bool moe_cache_residency(int device, int64_t * covered, int64_t * host, int64_t 
     // how many bytes come over the link in the steady state.  That capacity IS the device's resident expert bytes
     // (`g_arena_dev_bytes`, kept O(1) by `arena_bytes_delta`), so no second mirror is needed.  Lock-free -- see the
     // mirrors' comment.
+    const int64_t cov = g_arena_dev_bytes_mirror[device].load(std::memory_order_relaxed);
+    const int64_t all = g_res_host_mirror[device].load(std::memory_order_relaxed);
     if (covered != nullptr) { *covered = cov; }
     if (host != nullptr)    { *host    = all; }
     return all > 0;
@@ -14329,6 +14339,7 @@ static void pf_read_submit(std::vector<pf_job_t> & jobs, std::atomic<int> & pend
 // Wait until `pending` reaches 0, working on the queue meanwhile (the caller is one of the readers).
 static void pf_read_wait(std::atomic<int> & pending) {
     pf_pool_t * P = pf_pool();
+    while (pending.load(std::memory_order_relaxed) != 0) {
         pf_job_t * job = nullptr;
         {
             std::lock_guard<std::mutex> lk(P->m);
@@ -14342,6 +14353,7 @@ static void pf_read_wait(std::atomic<int> & pending) {
             continue;
         }
         std::unique_lock<std::mutex> lk(P->m);
+        if (pending.load(std::memory_order_relaxed) != 0) {
             P->done.wait_for(lk, std::chrono::milliseconds(1));
         }
     }
@@ -16124,6 +16136,7 @@ bool moe_cache_update_host(const ggml_tensor * weight, const ggml_tensor * weigh
     // `g_heat_prefill_ops` so a pre-prompt warmup pass does not consume the one-shot decision, and on the
     // pool so a run without `--host-experts pool` pays nothing.
     if (g_heat_on && g_pool_enabled && !g_pool_rank_done &&
+        g_heat_prefill_ops.load(std::memory_order_relaxed) > 0) {
         g_pool_rank_done = true;
         pool_rank_from_prefill_locked();
     }
@@ -18594,6 +18607,8 @@ static void report_locked() {
         // One census op per (layer, role, device) table per token; integer division loses at most
         // (n_band_tables - 1) ops.  The denominator comes from the sizing snapshot, not from the live
         // table set (which the model teardown has already freed by the time this report runs).
+        const int64_t n_band_tables = g_band_n_tables.load(std::memory_order_relaxed);
+        const int64_t tokens = n_band_tables > 0 ? g_band_ops.load(std::memory_order_relaxed) / n_band_tables : 0;
         GGML_LOG_INFO("%s: expert access: hits=%lld fills=%lld colds=%lld (hit=%.2f%% fill=%.2f%% cold=%.2f%%)\n",
                       __func__, (long long) g_acc_hits, (long long) g_acc_fills, (long long) g_acc_colds,
                       100.0 * (double) g_acc_hits / (double) acc, 100.0 * (double) g_acc_fills / (double) acc,
