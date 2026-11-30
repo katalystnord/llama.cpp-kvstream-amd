@@ -385,8 +385,43 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // Launch grouping (LLAMA_NC_GDN_ORDER=0: the plain build order): the output gate and the alpha / beta projections
+    // first with their chains right after them, then q, k, v right before their concats.  The backend's row concat then
+    // runs {wg, alpha, beta} (with the gate / beta epilogue) and {q, k, v} as one launch each.  Only the node order
+    // changes, every value is the same.
+    static const bool order = [] { const char * e = getenv("LLAMA_NC_GDN_ORDER"); return e == nullptr || atoi(e) != 0; }();
+    auto * z     = build_lora_mm(l.wg, x);
+    auto * alpha = build_lora_mm(l.ssm_alpha, x);
+    auto * bmm   = build_lora_mm(l.ssm_beta, x);
+    if (order) {
+        ggml_build_forward_expand(gf, z);
+        ggml_build_forward_expand(gf, alpha);
+        ggml_build_forward_expand(gf, bmm);
+    }
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, alpha, l.ssm_dt_b));
+    g = ggml_mul(ctx0, g, l.ssm_a);
+    if (hparams.ssm_decay_min < 0.0f) {
+        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+    }
+    auto * beta = ggml_sigmoid(ctx0, bmm);
+    auto * pq = build_lora_mm(l.wq, x);
+    auto * pk = build_lora_mm(l.wk, x);
+    auto * pv = build_lora_mm(l.wv, x);
+    if (order) {
+        ggml_build_forward_expand(gf, g);
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, pq);
+        ggml_build_forward_expand(gf, pk);
+        ggml_build_forward_expand(gf, pv);
+    }
+    auto * qkv = ggml_concat(ctx0, pq, pk, 0);
+    qkv = ggml_concat(ctx0, qkv, pv, 0);
+    if (order) {
+        // the concats right after wv, ahead of the conv-state gathers of the replay path (MTP decode and verify), so the
+        // backend can write q | k | v straight into them at every width -- one token under rs_replay included, where the
+        // gathers used to sit in between (node order only)
+        ggml_build_forward_expand(gf, qkv);
+    }
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -398,12 +433,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
-    g = ggml_mul(ctx0, g, l.ssm_a);
-    if (hparams.ssm_decay_min < 0.0f) {
-        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
-    }
 
     // decay on the first update, read on the last one
     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
@@ -421,7 +450,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, z));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);

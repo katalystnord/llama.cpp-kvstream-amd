@@ -165,6 +165,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
 // engine can read directly and fault on (ROCm 7.14, gfx1201) -- the `--load-mode none` startup fault.
 struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
+};
 
 static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
@@ -181,6 +182,7 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
     return new ggml_backend_event{dev, ev_ctx};
 }
 
+static void ggml_backend_meta_device_event_free(ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
     auto * ev_ctx = (ggml_backend_meta_event_context *) event->context;
     for (ggml_backend_event_t e : ev_ctx->simple_events) {
         ggml_backend_event_free(e);
