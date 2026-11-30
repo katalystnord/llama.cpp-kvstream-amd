@@ -19,6 +19,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "ssm-gate-beta-q8.cuh"   // the Q8_0 merged gate / beta row, shared with the GDN conv launch
+#include "topk-moe-dev.cuh"       // the router + topk body of the shexp-down co-launch
 
 #include <algorithm>
 #include <cstdint>
@@ -1310,6 +1311,106 @@ static __global__ void mul_mat_vec_q_ksplit_cat2(
     }
 }
 
+// Verify-width shared-expert down projection run as extra blocks of the router + topk launch (RDNA4, Q8_0, 4 tokens,
+// 512 experts, F32 router; ggml_cuda_router_shexp_down_try_fuse): blocks [0, blk_off) run topk_moe_cuda's body, the
+// rest the down launch's ksplit body with its own block index.  Neither half waits for the other (the down rows do not
+// read the router's output and the router's last-block counter counts router blocks only), and each block computes
+// exactly what it computes in its own launch.
+template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m>
+static __device__ __forceinline__ void mul_mat_vec_q_ksplit_body_off(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const uint32_t ids_stride, const uint32_t nrows_loop, const uint32_t blk_off) {
+    constexpr bool has_fusion = false, row_cat = false, gdn_epi = false;
+#define MMVQ_KSPLIT_BLOCK_X (blockIdx.x - blk_off)
+#include "mmvq-ksplit-body.inc"
+#undef MMVQ_KSPLIT_BLOCK_X
+}
+
+template <ggml_type type, int ncols_dst, bool small_k, bool halve_iters, int rows_per_block, bool long_k, bool small_m, int n_experts>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_q_ksplit_router_topk(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const uint32_t ids_stride, const uint32_t nrows_loop,
+        const float * r_logits, float * r_weights, int32_t * r_ids, const int r_n_expert_used, const float r_clamp_val,
+        const float r_scale_val, const topk_moe_config r_config, const float * r_x, const float * r_y, const int r_ncols2,
+        const int64_t r_stride_row, int * r_cnt, const uint32_t blk_off) {
+    // the down and router blocks share the 256-thread block (the launcher checks block_dims; other widths never launch this)
+    if constexpr (calc_nwarps_weight(type, ncols_dst, get_device_table_id(), long_k, small_m) != TOPK_MOE_ROWS_PER_BLOCK) {
+        NO_DEVICE_CODE;
+        return;
+    } else {
+    if (blockIdx.x < blk_off) {
+        topk_moe_cuda_body<n_experts, false, true, float, ncols_dst>(r_logits, r_weights, r_ids, nullptr, ncols_dst,
+            r_n_expert_used, r_clamp_val, r_scale_val, r_config, r_x, r_y, r_ncols2, r_stride_row, r_cnt);
+        return;
+    }
+    mul_mat_vec_q_ksplit_body_off<type, ncols_dst, small_k, halve_iters, rows_per_block, long_k, small_m>(
+        vx_ptr, vy_ptr, ids_ptr, fusion, dst_ptr, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x,
+        stride_sample_y, stride_sample_dst, ids_stride, nrows_loop, blk_off);
+    }
+}
+
+// The router + topk launch the next down projection may take (set by ggml_cuda_router_shexp_down_try_fuse around that
+// down node's own dispatch; .consumed tells it the down node launched both).
+struct ggml_cuda_router_shexp_request {
+    const float *                        dst = nullptr;   // the down projection's output
+    const ggml_cuda_router_topk_launch * L   = nullptr;
+    bool                                 consumed = false;
+};
+static thread_local ggml_cuda_router_shexp_request ggml_cuda_router_shexp_req;
+
+// GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK=1 (exactness check; needs GGML_CUDA_DISABLE_GRAPHS=1): after each co-launch the
+// standalone down and router + topk launches run again into the real buffers and every output word is compared with
+// the co-launch's (one stream sync per call).
+static bool ggml_cuda_router_shexp_check_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static __global__ void router_shexp_bitcmp(const uint32_t * a, const uint32_t * b, const size_t n, unsigned int * bad) {
+    const size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n && a[i] != b[i]) {
+        atomicAdd(bad, 1u);
+    }
+}
+struct router_shexp_check_state {
+    void * snap = nullptr; size_t snap_size = 0; unsigned int * bad = nullptr;
+    long long calls = 0, bad_down = 0, bad_router = 0;
+};
+static router_shexp_check_state g_router_shexp_chk[GGML_CUDA_MAX_DEVICES];
+static void router_shexp_snapshot(router_shexp_check_state & c, size_t off, const void * src, size_t bytes, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyAsync((char *) c.snap + off, src, bytes, cudaMemcpyDeviceToDevice, stream));
+}
+static unsigned int router_shexp_compare(router_shexp_check_state & c, size_t off, const void * cur, size_t bytes, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemsetAsync(c.bad, 0, sizeof(unsigned int), stream));
+    const size_t n = bytes / 4;
+    router_shexp_bitcmp<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>((const uint32_t *) ((const char *) c.snap + off), (const uint32_t *) cur, n, c.bad);
+    unsigned int h = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h, c.bad, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return h;
+}
+
+void ggml_cuda_router_shexp_arm(const ggml_tensor * down, const ggml_cuda_router_topk_launch * L) {
+    ggml_cuda_router_shexp_req.dst      = (const float *) down->data;
+    ggml_cuda_router_shexp_req.L        = L;
+    ggml_cuda_router_shexp_req.consumed = false;
+}
+
+bool ggml_cuda_router_shexp_taken() {
+    const bool taken = ggml_cuda_router_shexp_req.consumed;
+    ggml_cuda_router_shexp_req = {};
+    return taken;
+}
+
 
 template<ggml_type type, bool weight_rule = false>
 static std::pair<dim3, dim3> calc_launch_params(
@@ -1413,6 +1514,83 @@ static void mul_mat_vec_q_switch_fusion_ksplit(
     }
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+
+    if constexpr (type == GGML_TYPE_Q8_0 && c_ncols_dst == 4) {
+        // the shexp down projection with the router + topk launch it precedes (ggml_cuda_router_shexp_down_try_fuse)
+        const ggml_cuda_router_topk_launch * L = ggml_cuda_router_shexp_req.L;
+        if (L != nullptr && !ggml_cuda_router_shexp_req.consumed && dst == ggml_cuda_router_shexp_req.dst && ids == nullptr &&
+                nbytes_shared == 0 && block_nums.y == 1 && block_nums.z == 1 && block_dims.x == WARP_SIZE &&
+                block_dims.y == TOPK_MOE_ROWS_PER_BLOCK && block_dims.z == 1 &&
+                L->n_experts == 512 && L->x_type == GGML_TYPE_F32 && L->n_tokens == c_ncols_dst &&
+                !ggml_cuda_grid_stall_pad(dim3(L->grid_x + block_nums.x, 1, 1), block_dims, nullptr, 1, /*quiet =*/ true)) {
+            const dim3 grid(L->grid_x + block_nums.x, 1, 1);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, block_dims, 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit_router_topk<type, c_ncols_dst, small_k, halve_iters, rows_per_block, long_k, small_m, 512>, lp,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop,
+                L->logits, L->weights, L->ids, L->n_expert_used, L->clamp_val, L->scale_val, L->config,
+                (const float *) L->x, L->y, L->ncols2, L->stride_row, L->cnt, L->grid_x);
+            if (ggml_cuda_router_shexp_check_on()) {
+#if defined(GGML_USE_HIP)
+                hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+                CUDA_CHECK(hipStreamIsCapturing(stream, &cs));
+                const bool capturing = cs != hipStreamCaptureStatusNone;
+#else
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
+                const bool capturing = cs != cudaStreamCaptureStatusNone;
+#endif
+                if (capturing) {
+                    GGML_ABORT("GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK needs GGML_CUDA_DISABLE_GRAPHS=1");
+                }
+                int dev = 0;
+                CUDA_CHECK(cudaGetDevice(&dev));
+                router_shexp_check_state & c = g_router_shexp_chk[dev];
+                const size_t b_dst = (size_t) stride_col_dst * c_ncols_dst * sizeof(float);
+                const size_t b_log = (size_t) L->n_experts * L->n_tokens * sizeof(float);
+                const size_t b_w   = (size_t) L->n_expert_used * L->n_tokens * sizeof(float);
+                const size_t b_ids = (size_t) L->n_experts * L->n_tokens * sizeof(int32_t);
+                const size_t need  = b_dst + b_log + b_w + b_ids;
+                if (c.snap_size < need) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (c.snap != nullptr) {
+                        CUDA_CHECK(cudaFree(c.snap));
+                    }
+                    CUDA_CHECK(cudaMalloc(&c.snap, need));
+                    c.snap_size = need;
+                    if (c.bad == nullptr) {
+                        CUDA_CHECK(cudaMalloc(&c.bad, sizeof(unsigned int)));
+                    }
+                }
+                router_shexp_snapshot(c, 0, dst, b_dst, stream);
+                router_shexp_snapshot(c, b_dst, L->logits, b_log, stream);
+                router_shexp_snapshot(c, b_dst + b_log, L->weights, b_w, stream);
+                router_shexp_snapshot(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
+                const ggml_cuda_kernel_launch_params lp1 = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, lp1,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, nrows_loop);
+                const ggml_cuda_kernel_launch_params lp2 = ggml_cuda_kernel_launch_params(dim3(L->grid_x, 1, 1),
+                    dim3(WARP_SIZE, TOPK_MOE_ROWS_PER_BLOCK, 1), 0, stream);
+                ggml_cuda_kernel_launch(topk_moe_cuda<512, false, true, float, c_ncols_dst>, lp2,
+                    L->logits, L->weights, L->ids, (float *) nullptr, c_ncols_dst, L->n_expert_used, L->clamp_val, L->scale_val,
+                    L->config, (const float *) L->x, L->y, L->ncols2, L->stride_row, L->cnt);
+                const unsigned int bd = router_shexp_compare(c, 0, dst, b_dst, stream);
+                const unsigned int br = router_shexp_compare(c, b_dst, L->logits, b_log, stream) +
+                                        router_shexp_compare(c, b_dst + b_log, L->weights, b_w, stream) +
+                                        router_shexp_compare(c, b_dst + b_log + b_w, L->ids, b_ids, stream);
+                c.calls++; c.bad_down += bd; c.bad_router += br;
+                if (c.calls == 1 || c.calls % 1000 == 0 || bd || br) {
+                    fprintf(stderr, "GGML_CUDA_ROUTER_TOPK_SHEXP_CHECK dev %d: %lld calls, mismatched words: down %lld, router %lld%s\n",
+                            dev, c.calls, c.bad_down, c.bad_router, (bd || br) ? "  <-- THIS CALL" : "");
+                }
+            }
+            ggml_cuda_router_shexp_req.consumed = true;
+            return;
+        }
+    }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
     ggml_cuda_kernel_launch(mul_mat_vec_q_ksplit<type, c_ncols_dst, false, small_k, halve_iters, rows_per_block, long_k, small_m>, launch_params,
@@ -3545,8 +3723,87 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
             fprintf(stderr, " tokens %d\n", (int) T);
         }
     }
+    // Concat elision (one token, and 2..4 tokens with verify_folds; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
+    // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
+    // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
+    // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
+    // the allocator cannot have given that buffer to anything written or read in between except the group's own
+    // (unwritten) outputs -- and the activation the launch reads: its Q8_1 copy (a compute-buffer scratch when the producer
+    // wrote it, [TAG_CONVERT_SCRATCH]) or, when the activation is Q8_1 already, the activation itself.  Both are checked.
+    static const bool cat_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_CAT"); return e == nullptr || atoi(e) != 0; }();
+    ggml_tensor out_cat[3];
+    int cat_end = 0;
+    int ci[2] = { -1, -1 };
+    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && (T == 1 || verify_folds) && n_mm == 3 && mm_idx[2] == last) {
+        for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
+            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ci[c++] = j;
+                if (cgraph->nodes[j]->op != GGML_OP_CONCAT) {
+                    break;
+                }
+            }
+        }
+    }
+    if (ci[1] >= 0) {
+        const ggml_tensor * c1 = cgraph->nodes[ci[0]];
+        const ggml_tensor * c2 = cgraph->nodes[ci[1]];
+        const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+        const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        if (c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c1, 0) == 0 &&
+                ggml_get_op_params_i32(c2, 0) == 0 && c1->src[0] == mm[0] && c1->src[1] == mm[1] && c2->src[0] == c1 &&
+                c2->src[1] == mm[2] && f32c(mm[0]) && f32c(mm[1]) && f32c(mm[2]) && f32c(c1) && f32c(c2) &&
+                c2->ne[1] == T && c1->ne[1] == T && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
+                c2->ne[0] == mm[0]->ne[0] + mm[1]->ne[0] + mm[2]->ne[0] &&
+                (mm[0]->src[1]->type != GGML_TYPE_Q8_1 || !overlap(c2, mm[0]->src[1])) && [&] {
+                    // the producer-written Q8_1 rows of the activation (same size formula as the launcher's)
+                    const void * q = ggml_cuda_convert_lookup(ctx, mm[main_k]->src[1], GGML_TYPE_Q8_1);
+                    if (q == nullptr) {
+                        return true;
+                    }
+                    const ggml_tensor * a = mm[main_k]->src[1];
+                    const uintptr_t q0 = (uintptr_t) q;
+                    const uintptr_t q1 = q0 + a->ne[3]*a->ne[2]*a->ne[1]*GGML_PAD(a->ne[0], MATRIX_ROW_PADDING)*sizeof(block_q8_1)/QK8_1;
+                    const uintptr_t c0 = (uintptr_t) c2->data, c1e = c0 + ggml_nbytes(c2);
+                    return !(c0 < q1 && q0 < c1e);
+                }()) {
+            const int idxs[5] = { mm_idx[0], mm_idx[1], mm_idx[2], ci[0], ci[1] };
+            const ggml_op ops[5] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_CONCAT };
+            const int outs[1] = { ci[1] };
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, outs, 1)) {
+                int64_t off = 0;
+                for (int k = 0; k < 3; ++k) {
+                    out_cat[k] = *mm[k];
+                    out_cat[k].data = (char *) c2->data + off*sizeof(float);
+                    if (T > 1) {
+                        // column t of segment k at c2 + t * c2's row length + off: the concat's column stride
+                        out_cat[k].nb[1] = c2->nb[1];
+                        out_cat[k].nb[2] = c2->nb[2];
+                        out_cat[k].nb[3] = c2->nb[3];
+                    }
+                    off += mm[k]->ne[0];
+                    out[k] = &out_cat[k];
+                }
+                for (int k = 0, c = 0; k < n_mm; ++k) {
+                    if (k != main_k) {
+                        fusion_data.cat_dst[c++] = out[k];
+                    }
+                }
+                cat_end = ci[1];
+                static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+                static bool seen[2] = { false, false };
+                if (log && !seen[T > 1]) {
+                    seen[T > 1] = true;
+                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat, tokens %d\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0],
+                            (int) mm[2]->ne[0], (int) T);
+                }
+            }
+        }
+    }
     ggml_cuda_mul_mat_vec_q(ctx, mm[main_k]->src[0], mm[main_k]->src[1], nullptr, out[main_k], &fusion_data);
-    return (gdn_end > 0 ? gdn_end : last) - i;
+    return (gdn_end > 0 ? gdn_end : cat_end > 0 ? cat_end : last) - i;
 }
 
 
