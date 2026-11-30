@@ -15,6 +15,7 @@
 #include "moe-expert-cache.h"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
+#include "mm-small-k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mmvq-wmma.cuh"
@@ -22,6 +23,8 @@
 #include "moe-weighted-reduction.cuh"
 
 #include <cctype>
+#include <vector>
+#include <atomic>
 #include <cstring>
 
 static __global__ void k_compute_batched_ptrs(
@@ -830,6 +833,150 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
+// Tiny-K F32 matmul: dst[m, n] = sum_k src0[k, m] * src1[k, n] for K = src0->ne[0] and M = src0->ne[1] in {1, 3}, 2-D.
+// NemoChonk's hyper-connection stream mixes are such matmuls (K = n_stream = 3, or 1 for the write outer product,
+// N = n_embd*n_tokens columns); they fell through to the cuBLAS F32 GEMM (cublasSgemm, OP_T/OP_N), a ~3 us Tensile
+// launch for a few microseconds of memory traffic.  One thread per column n; per output an FMA chain from +0 over
+// ascending k.  GGML_CUDA_TINY_K_MM=0: off (cuBLAS); =2: verify -- run cuBLAS into dst and this kernel into a scratch
+// buffer, compare the bits on the host (synchronous: run with GGML_CUDA_DISABLE_GRAPHS=1; calls made while
+// capturing are not compared) and report the mismatch count at exit.  The first hit per device logs one line.
+template <int K>
+static __global__ void mul_mat_tiny_k_f32(const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int M, const int64_t N, const int64_t s01, const int64_t s11, const int64_t ldc) {
+    const int64_t n = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (n >= N) {
+        return;
+    }
+    float yk[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        yk[k] = y[n*s11 + k];
+    }
+    for (int m = 0; m < M; ++m) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            acc = fmaf(x[m*s01 + k], yk[k], acc);
+        }
+        dst[n*ldc + m] = acc;
+    }
+}
+
+int ggml_cuda_tiny_k_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_TINY_K_MM");
+        return e == nullptr ? 1 : atoi(e);
+    }();
+    return mode;
+}
+
+static std::atomic<long long> g_tiny_k_hits[GGML_CUDA_MAX_DEVICES];
+static std::atomic<long long> g_tiny_k_checked{0}, g_tiny_k_bad_calls{0}, g_tiny_k_bad_values{0};
+
+static void ggml_cuda_tiny_k_report() {
+    // verify mode always reports its comparison; the launch census is a diagnostic (GGML_CUDA_GDN_EPI_LOG), so a
+    // default run does not print anything on stderr (a log-based text hash must not move with a switch counter)
+    if (ggml_cuda_tiny_k_mode() != 2 && getenv("GGML_CUDA_GDN_EPI_LOG") == nullptr) {
+        return;
+    }
+    for (int d = 0; d < ggml_cuda_info().device_count; ++d) {
+        fprintf(stderr, "ggml_cuda_tiny_k: device %d: %lld tiny-K matmul launches\n", d, (long long) g_tiny_k_hits[d].load());
+    }
+    if (ggml_cuda_tiny_k_mode() == 2) {
+        fprintf(stderr, "ggml_cuda_tiny_k: verify: %lld calls compared, %lld differ, %lld values differ\n",
+                (long long) g_tiny_k_checked.load(), (long long) g_tiny_k_bad_calls.load(), (long long) g_tiny_k_bad_values.load());
+    }
+}
+
+// The shapes verified against cuBLAS (GGML_CUDA_TINY_K_MM=2, hipBLASLt and rocBLAS, decode to 2K-token prefill): K and M
+// in {1, 3}, N >= 64 (below that, or with an even K, other arms of ggml_cuda_mul_mat may take the matmul first).  A
+// scaled or FWHT-hinted matmul is never taken.  Shared by the dispatch and the hc write fusion, so both take exactly the
+// matmuls this kernel was checked on.
+bool ggml_cuda_mul_mat_tiny_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           (src0->ne[0] == 1 || src0->ne[0] == 3) && (src0->ne[1] == 1 || src0->ne[1] == 3) && src1->ne[1] >= 64 &&
+           !ggml_cuda_mm_scaled(dst) && !ggml_cuda_op_mul_mat_use_fwht(dst) &&
+           src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src1->ne[0] == src0->ne[0] && dst->ne[0] == src0->ne[1] && dst->ne[1] == src1->ne[1] &&
+           src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+           src0->nb[1] % sizeof(float) == 0 && src1->nb[1] % sizeof(float) == 0 && dst->nb[1] % sizeof(float) == 0;
+}
+
+static void ggml_cuda_mul_mat_tiny_k_launch(cudaStream_t stream, const ggml_tensor * src0, const ggml_tensor * src1,
+        float * dst_d, const int64_t ldc) {
+    const int     K   = (int) src0->ne[0];
+    const int     M   = (int) src0->ne[1];
+    const int64_t N   = src1->ne[1];
+    const int64_t s01 = src0->nb[1] / sizeof(float);
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const float * x   = (const float *) src0->data;
+    const float * y   = (const float *) src1->data;
+    const dim3 block(256);
+    const dim3 grid((unsigned) ((N + 255) / 256));
+    switch (K) {
+        case 1: mul_mat_tiny_k_f32<1><<<grid, block, 0, stream>>>(x, y, dst_d, M, N, s01, s11, ldc); break;
+        default: mul_mat_tiny_k_f32<3><<<grid, block, 0, stream>>>(x, y, dst_d, M, N, s01, s11, ldc); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// true when the tiny-K path computed dst (verify mode: cuBLAS computed it and the kernel was compared)
+static bool ggml_cuda_mul_mat_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int mode = ggml_cuda_tiny_k_mode();
+    if (mode == 0 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) ||
+            !ggml_cuda_mul_mat_tiny_k_ok(src0, src1, dst)) {
+        return false;
+    }
+    static const bool armed = [] { atexit(ggml_cuda_tiny_k_report); return true; }();
+    (void) armed;
+    if (g_tiny_k_hits[ctx.device]++ == 0) {
+        GGML_LOG_INFO("%s: device %d: first tiny-K F32 matmul (M %lld, K %lld, N %lld)%s\n", __func__, ctx.device,
+                (long long) src0->ne[1], (long long) src0->ne[0], (long long) src1->ne[1], mode == 2 ? ", verify mode" : "");
+    }
+    const int64_t ldc = dst->nb[1] / sizeof(float);
+    if (mode != 2) {
+        ggml_cuda_mul_mat_tiny_k_launch(ctx.stream(), src0, src1, (float *) dst->data, ldc);
+        return true;
+    }
+    ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    if (ctx.capturing) {
+        return true;
+    }
+    const int64_t M = src0->ne[1], N = src1->ne[1];
+    const int64_t n_el = (N - 1)*ldc + M;
+    ggml_cuda_pool_alloc<float> tmp(ctx.pool(), n_el);
+    ggml_cuda_mul_mat_tiny_k_launch(ctx.stream(), src0, src1, tmp.get(), ldc);
+    std::vector<uint32_t> a(n_el), b(n_el);
+    CUDA_CHECK(cudaMemcpyAsync(a.data(), dst->data, n_el*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(b.data(), tmp.get(), n_el*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    long long bad = 0;
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t m = 0; m < M; ++m) {
+            bad += a[n*ldc + m] != b[n*ldc + m];
+        }
+    }
+    g_tiny_k_checked++;
+    if (bad) {
+        if (g_tiny_k_bad_calls++ < 8) {
+            for (int64_t n = 0, shown = 0; n < N && shown < 4; ++n) {
+                for (int64_t m = 0; m < M && shown < 4; ++m) {
+                    const uint32_t ua = a[n*ldc + m], ub = b[n*ldc + m];
+                    if (ua != ub) {
+                        float fa, fb;
+                        memcpy(&fa, &ua, 4); memcpy(&fb, &ub, 4);
+                        GGML_LOG_WARN("%s: verify: M %lld K %lld N %lld [%lld,%lld] cublas %.9g (%08x) tiny %.9g (%08x)\n", __func__,
+                                (long long) M, (long long) src0->ne[0], (long long) N, (long long) m, (long long) n, fa, ua, fb, ub);
+                        shown++;
+                    }
+                }
+            }
+        }
+        g_tiny_k_bad_values += bad;
+    }
+    return true;
+}
+
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     // BF16 results run through the established F32 kernels and convert once at the end (univariate
     // per-kernel BF16 stores are NVIDIA-only upstream; on HIP this keeps every delivery kernel intact
@@ -953,6 +1100,16 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (ggml_cuda_mul_mat_tiny_k(ctx, src0, src1, dst)) {
+        return false;
+    }
+    // upstream #35314 (issue #605): F32/F16/BF16 weights with a tiny K and at most 16 rows (NemoChonk's
+    // hyper-connection read/mix/write) avoid cuBLAS/rocBLAS, whose very wide gfx12 GEMM can leave output
+    // unwritten (ROCm/rocm-libraries#14983).  The tiny-K F32 arm above keeps its own verified shapes first.
+    if (ggml_cuda_tiny_k_mode() == 1 && ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+        return false;
     }
     MMB_T(ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst), 6);
     return false;

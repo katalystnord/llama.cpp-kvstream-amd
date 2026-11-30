@@ -47,18 +47,20 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
             vals[0] *= inv_sum;
         }
         return;
+    }
 
     // phase 1: per "virtual warp" (the generic kernel's consecutive 32-column group)
     float partial = 0.f;
 #pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        if (active) {
     for (int w = 0; w < experts_per_thread; w++) {
         const int   idx    = lane + w * WARP_SIZE;
         const bool  active = !use_limit || (idx < limit);
         vals[w]            = active ? expf(vals[w] - max_val) : 0.f;
         const float rw     = warp_reduce_sum(vals[w]);
+        if (lane == w) {
             partial = rw;
+        }
+    }
 
     // phase 2: re-reduce the per-warp results (lanes >= experts_per_thread contribute 0)
     const float sum     = warp_reduce_sum(lane < experts_per_thread ? partial : 0.f);
@@ -400,8 +402,10 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 4:
+            ggml_cuda_kernel_launch(topk_moe_cuda<4, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config,
+                (const float *) nullptr, (const float *) nullptr, 0, (int64_t) 0, (int *) nullptr);
             break;
         case 8:
             ggml_cuda_kernel_launch(topk_moe_cuda<8, has_bias>, launch_params,
@@ -576,3 +580,4 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
     return true;
 }
+                                  const ggml_tensor *             denom,   // CLAMP, or SCALE(sum + bias)
