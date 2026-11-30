@@ -35,6 +35,9 @@ void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+void quantize_mmq_few_wmma_q8_1_cuda(
+        int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
 // src1 of the few-row MMQ for NVFP4 src0 with 4-bit src1 (Blackwell), quantized like quantize_mmq_nvfp4: a float scale per column, E2M1 values with a UE4M3 scale per 16 values.
 // A 64 value block has the block_nvfp4 layout: 8 ints of packed values and an int of 4 scales. The values of int i are k = 8i .. 8i + 7 of the m16n8k64 MMA.
 // Per channel, 256 values and column group:

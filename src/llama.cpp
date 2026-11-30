@@ -205,6 +205,8 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
                 LLAMA_LOG_ERROR("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 1 devices\n", __func__);
                 return false;
             }
+                return false;
+            }
 
             LLAMA_LOG_INFO("%s: creating a Meta device for tensor parallelism from %zu devices:\n", __func__, devs.size());
             for (size_t i = 0; i < devs.size(); ++i) {
@@ -487,6 +489,8 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
     std::string path_model;
     std::vector<std::string> splits = {};
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, path_model, splits, file, params);
+}
+
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
