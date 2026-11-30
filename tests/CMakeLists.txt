@@ -189,6 +189,8 @@ llama_build(test-qsa-multiseq-purity.cpp)
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
+# draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
+llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
 # scheduler prefill MoE up+gate split-merge decision table (PR #622, default ON with
 # GGML_SCHED_PREFILL_MOE_MERGE=0 kill switch): CPU-only, no model/GPU needed.
 llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
