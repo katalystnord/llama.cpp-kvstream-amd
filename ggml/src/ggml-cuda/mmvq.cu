@@ -3457,8 +3457,80 @@ int ggml_cuda_mul_mat_row_concat_try_fuse(ggml_backend_cuda_context & ctx, const
     if (gdn_end > 0) {
         mmvq_gdn_epi_log("decode", mm[gm.ia], 1);
     }
+    // Concat elision (one token; GGML_CUDA_MMVQ_ROW_CONCAT_CAT=0: off): a same-type group of three followed directly by
+    // CONCAT(mm0, mm1, dim 0) and CONCAT(that, mm2, dim 0), with nothing else reading the matmuls or the first concat
+    // (NemoChonk's GDN q | k | v), writes its rows straight into the second concat's buffer at their offsets; the two
+    // concats do not run.  Only the nodes of the group and views / no-ops lie between the launch and the second concat, so
+    // the allocator cannot have given that buffer to anything written or read in between except the group's own
+    // (unwritten) outputs -- and the activation the launch reads: its Q8_1 copy (a compute-buffer scratch when the producer
+    // wrote it, [TAG_CONVERT_SCRATCH]) or, when the activation is Q8_1 already, the activation itself.  Both are checked.
+    static const bool cat_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_ROW_CONCAT_CAT"); return e == nullptr || atoi(e) != 0; }();
+    ggml_tensor out_cat[3];
+    int cat_end = 0;
+    int ci[2] = { -1, -1 };
+    if (cat_on && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) && gdn_end == 0 && same_type && n_mm == 3 && mm_idx[2] == last) {
+        for (int j = last + 1, c = 0; j < std::min(cgraph->n_nodes, last + 12) && c < 2; ++j) {
+            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                ci[c++] = j;
+                if (cgraph->nodes[j]->op != GGML_OP_CONCAT) {
+                    break;
+                }
+            }
+        }
+    }
+    if (ci[1] >= 0) {
+        const ggml_tensor * c1 = cgraph->nodes[ci[0]];
+        const ggml_tensor * c2 = cgraph->nodes[ci[1]];
+        const auto f32c = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); };
+        const auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a), b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        if (c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && ggml_get_op_params_i32(c1, 0) == 0 &&
+                ggml_get_op_params_i32(c2, 0) == 0 && c1->src[0] == mm[0] && c1->src[1] == mm[1] && c2->src[0] == c1 &&
+                c2->src[1] == mm[2] && f32c(mm[0]) && f32c(mm[1]) && f32c(mm[2]) && f32c(c1) && f32c(c2) &&
+                c2->ne[1] == 1 && c2->ne[2] == 1 && c2->ne[3] == 1 && c2->data != nullptr &&
+                c2->ne[0] == mm[0]->ne[0] + mm[1]->ne[0] + mm[2]->ne[0] &&
+                (mm[0]->src[1]->type != GGML_TYPE_Q8_1 || !overlap(c2, mm[0]->src[1])) && [&] {
+                    // the producer-written Q8_1 rows of the activation (same size formula as the launcher's)
+                    const void * q = ggml_cuda_convert_lookup(ctx, mm[main_k]->src[1], GGML_TYPE_Q8_1);
+                    if (q == nullptr) {
+                        return true;
+                    }
+                    const ggml_tensor * a = mm[main_k]->src[1];
+                    const uintptr_t q0 = (uintptr_t) q;
+                    const uintptr_t q1 = q0 + a->ne[3]*a->ne[2]*a->ne[1]*GGML_PAD(a->ne[0], MATRIX_ROW_PADDING)*sizeof(block_q8_1)/QK8_1;
+                    const uintptr_t c0 = (uintptr_t) c2->data, c1e = c0 + ggml_nbytes(c2);
+                    return !(c0 < q1 && q0 < c1e);
+                }()) {
+            const int idxs[5] = { mm_idx[0], mm_idx[1], mm_idx[2], ci[0], ci[1] };
+            const ggml_op ops[5] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_CONCAT };
+            const int outs[1] = { ci[1] };
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops, outs, 1)) {
+                int64_t off = 0;
+                for (int k = 0; k < 3; ++k) {
+                    out_cat[k] = *mm[k];
+                    out_cat[k].data = (char *) c2->data + off*sizeof(float);
+                    off += mm[k]->ne[0];
+                    out[k] = &out_cat[k];
+                }
+                for (int k = 0, c = 0; k < n_mm; ++k) {
+                    if (k != main_k) {
+                        fusion_data.cat_dst[c++] = out[k];
+                    }
+                }
+                cat_end = ci[1];
+                static const bool log = getenv("GGML_CUDA_GDN_EPI_LOG") != nullptr;
+                static bool seen = false;
+                if (log && !seen) {
+                    seen = true;
+                    fprintf(stderr, "row_concat_cat: rows %d %d %d into one concat\n", (int) mm[0]->ne[0], (int) mm[1]->ne[0], (int) mm[2]->ne[0]);
+                }
+            }
+        }
+    }
     ggml_cuda_mul_mat_vec_q(ctx, mm[main_k]->src[0], mm[main_k]->src[1], nullptr, out[main_k], &fusion_data);
-    return (gdn_end > 0 ? gdn_end : last) - i;
+    return (gdn_end > 0 ? gdn_end : cat_end > 0 ? cat_end : last) - i;
 }
 
 

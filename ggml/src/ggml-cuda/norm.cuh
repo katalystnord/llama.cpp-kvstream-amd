@@ -20,6 +20,12 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
 void ggml_cuda_op_rms_norm_scale_pair_fused(ggml_backend_cuda_context & ctx, ggml_tensor * norm0, ggml_tensor * scale0,
         ggml_tensor * norm1, ggml_tensor * scale1);
 
+int ggml_cuda_rms_norm3_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+bool ggml_cuda_norm_hub_on();
+// consumer window of an FFN input norm the hub reorder moved (norm_q8_1_match): the reorder keeps every consumer in it
+#define GGML_CUDA_NORM_HUB_WINDOW 128
+int  ggml_cuda_rms_norm_hub_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               dst,
@@ -41,6 +47,16 @@ bool ggml_cuda_op_add_rms_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor
 
 int  ggml_cuda_add_rms_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 int  ggml_cuda_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+// NemoChonk hc read (tiny-K MUL_MAT) + RESHAPE + the norm_q8_1 pair as one kernel; returns the extra nodes consumed
+// the NemoChonk hyper-connection write in front of the read (ggml_cuda_hc_write_read_norm_try_fuse, ggml-cuda-try-fuse.cu):
+// B = w x u, A = mix x s_old, add = B + A (or A + B), already matched there
+struct ggml_cuda_hc_write_args {
+    const ggml_tensor * B;
+    const ggml_tensor * A;
+    ggml_tensor *       add;
+};
+int  ggml_cuda_hc_read_norm_q8_1_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
+                                          const ggml_cuda_hc_write_args * wr = nullptr);
 
 int  ggml_cuda_l2_norm_pair_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 
