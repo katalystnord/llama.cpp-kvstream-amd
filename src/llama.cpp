@@ -433,9 +433,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         }
 
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+            params.host_experts_mode, params.host_experts_limit_gib, params.check_tensors, params.model_scan, params.no_alloc, params.load_mtp, params.allow_nextn_cpu_offload, params.n_cpu_moe_from_end, params.kv_overrides, params.tensor_buft_overrides);
 
-        ml.lazy.mode = params.lazy_mode;
         ml.lazy.mode            = params.lazy_mode;
         ml.lazy.size_bytes      = (size_t) params.lazy_size_mib * 1024 * 1024;
         ml.lazy.threshold_bytes = (size_t) params.lazy_threshold_mib * 1024 * 1024;
