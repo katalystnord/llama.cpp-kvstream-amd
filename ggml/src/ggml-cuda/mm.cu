@@ -1371,6 +1371,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (ggml_is_quantized(src0->type)) {
             const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
             if (ne2 <= mmvq_mmid_max) {
+                if (moe_cache_has_prefill_l1_staged()) {
+                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                }
                 // an MWR-armed down node keeps its down + reduction fold, which declines an x_scale (the scale pass runs)
                 const bool fold = scale_fold && ctx.mwr_fold_experts != dst && ggml_cuda_should_fuse_mul_mat_vec_q(dst, false, true);
                 ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
@@ -1378,11 +1381,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         } else if (src0->type == GGML_TYPE_F8_E4M3 &&
                 ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne2, /*mul_mat_id =*/ true)) {
+            if (moe_cache_has_prefill_l1_staged()) {
+                moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+            }
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
             return false;
         } else if (ne2 <= MMVQ_MAX_BATCH_SIZE && mmvf_src1_ok(src0, src1)) {
             // MMVF reads src0 in pairs of values, so it needs an even number of columns
             if (GGML_CUDA_CC_IS_AMD(cc) && ne00 % 2 == 0) {
+                if (moe_cache_has_prefill_l1_staged()) {
+                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                }
                 ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
                 return false;
             }
@@ -1391,12 +1400,23 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // upstream's few-row MMQ (#32065) is NVIDIA-only (mmq-few.cu is compiled out under HIP), and MMB is
         // RDNA-only, so the two predicates are disjoint by backend; upstream's keeps its precedence.
         if (use_mmq_few) {
+            if (moe_cache_has_prefill_l1_staged()) {
+                moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+            }
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
             return false;
         }
 
         if (ggml_cuda_mmb_supported_mmid(src0, src1, ids, dst)) {
-            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst);
+            const void *    l1_arena = nullptr;
+            const int32_t * l1_prs   = nullptr;
+            int             l1_slots = 0;
+            if (moe_cache_has_prefill_l1_staged()) {
+                if (!moe_cache_get_prefill_l1(src0, ctx.device, &l1_arena, &l1_prs, &l1_slots, nullptr)) {
+                    moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+                }
+            }
+            ggml_cuda_mul_mat_id_mmb(ctx, src0, src1, ids, dst, l1_arena, l1_prs, l1_slots);
             return false;
         }
 
@@ -1405,10 +1425,18 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return scale_fold;
         }
 
+        if (moe_cache_has_prefill_l1_staged()) {
+            moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
+        }
+
         if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
         }
+    }
+
+    if (moe_cache_has_prefill_l1_staged()) {
+        moe_cache_materialize_prefill_l1(src0->data, ctx.device, ctx.stream());
     }
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization

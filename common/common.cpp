@@ -2137,6 +2137,18 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     }
 }
 
+bool common_memory::seq_park(llama_seq_id seq_id, bool park) const {
+}
+bool common_memory::can_park() const {
+}
+bool common_memory::seq_compact(llama_seq_id seq_id) const {
+    if (!ctx_tgt) {
+        return false;
+    }
+    llama_synchronize(ctx_tgt);
+    return llama_memory_seq_compact(llama_get_memory(ctx_tgt), seq_id);
+}
+
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
@@ -2156,6 +2168,19 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// block 07 (r290): `--wmma-verify off|auto|N` -- the verify band's WMMA iu8 floor (0 = off, the default;
+// -1 = `auto`, which the backend resolves PER TYPE from the measured crossover).  Applied to every device
+// through the backend registry's own proc-address table: this is a kernel-family selector, so it
+// must be in place before the model's launchers are chosen, and the registry lookup is how `common` reaches
+// the RDNA4 CUDA backend without a CUDA symbol and without a new cross-backend interface member.  A backend
+// that does not answer (anything but the RDNA4 CUDA backend) is left alone; with the floor at its default of
+// 0 nothing is called at all, so the delivery's kernels -- and its byte-identical greedy contract, which this
+// option breaks by design while it is on -- are untouched.
+//
+// Why here: `common_model_params_to_llama()` is the one funnel every tool (llama-cli, llama-server,
+// llama-bench, llama-batched-bench, llama-perplexity, ...) passes through AFTER `llama_backend_init()` has
+// registered the backends and BEFORE any model or context exists.  `common_init_from_params()` would not do:
+// the bench tools load the model themselves and never call it.
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -2169,6 +2194,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    mparams.lazy_size_mib      = params.lazy_size_mib;
+    mparams.lazy_threshold_mib = params.lazy_threshold_mib;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
@@ -2360,7 +2387,12 @@ std::vector<llama_token> common_tokenize(
 }
 
 std::vector<llama_token> common_tokenize(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+                        bool   add_special,
+                        bool   parse_special,
      const std::vector<std::pair<size_t, size_t>> & text_only) {
+    return llama_tokenize_text_spans(vocab, text, add_special, parse_special, text_only);
 }
 
 std::string common_token_to_piece(const struct llama_context * ctx, llama_token token, bool special) {
@@ -2849,7 +2881,9 @@ bool common_prompt_batch_decode(
                                int & n_past,
                                int   n_batch,
                   std::string_view   state_path,
-                              bool   save_state) {
+                              bool   save_state,
+                const llama_token * lookahead,
+                               int   n_lookahead) {
     if (n_new == 0) {
         return true;
     }
@@ -2885,6 +2919,56 @@ bool common_prompt_batch_decode(
         }
         n_past++;
     } else {
+        // PLE prefetch history must match what the KV-cache gather will read.
+        // Positions come from the same source as common_batch_get_one(); the
+        // all_tokens tail is only a valid contiguous history when its length
+        // equals the next position (no context shift / session gap).
+        const llama_pos p0 = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
+        const bool history_aligned = (p0 == offset);
+        std::vector<llama_pos> pos_cur((size_t) n_new);
+        for (int i = 0; i < n_new; ++i) {
+            pos_cur[(size_t) i] = p0 + i;
+        }
+        std::vector<llama_token> hist_cur;
+        if (history_aligned && offset > 0) {
+            const int h0 = std::max(0, offset - 16);
+            hist_cur.assign(all_tokens.begin() + h0, all_tokens.begin() + offset);
+        }
+        // Current-chunk PLE prefetch with real history (normal priority so the
+        // gather never waits behind the advisory next-chunk lookahead below).
+        {
+            llama_ple_prefetch req{};
+            req.tokens       = all_tokens.data() + offset;
+            req.pos          = pos_cur.data();
+            req.seq_id       = 0;
+            req.history      = hist_cur.empty() ? nullptr : hist_cur.data();
+            req.n_history    = hist_cur.size();
+            req.n_tokens     = (size_t) n_new;
+            req.low_priority = false;
+            llama_context_prefetch_ple(ctx, &req);
+        }
+        // next-chunk PLE read-ahead: predict the chunk after this one before
+        // decoding this one, so its fetch hides behind this chunk's compute.
+        if (lookahead != nullptr && n_lookahead > 0) {
+            std::vector<llama_pos> pos_look((size_t) n_lookahead);
+            for (int i = 0; i < n_lookahead; ++i) {
+                pos_look[(size_t) i] = p0 + n_new + i;
+            }
+            std::vector<llama_token> hist_look;
+            if (history_aligned) {
+                const size_t h0 = all_tokens.size() > 16 ? all_tokens.size() - 16 : 0;
+                hist_look.assign(all_tokens.begin() + (long) h0, all_tokens.end());
+            }
+            llama_ple_prefetch req{};
+            req.tokens       = lookahead;
+            req.pos          = pos_look.data();
+            req.seq_id       = 0;
+            req.history      = hist_look.empty() ? nullptr : hist_look.data();
+            req.n_history    = hist_look.size();
+            req.n_tokens     = (size_t) n_lookahead;
+            req.low_priority = true;
+            llama_context_prefetch_ple(ctx, &req);
+        }
         llama_tokens new_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_new);
         common_batch batch = common_batch_get_one(ctx, new_tokens);
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
