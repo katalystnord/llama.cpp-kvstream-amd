@@ -273,6 +273,7 @@ public:
     uint32_t kv_pool_blocks_per_row() const;
     // may a resolve of `n_rows` selections be served without evicting a page it just claimed?
     bool kv_pool_serves(uint32_t n_rows) const;
+    bool kv_pool_holds(uint32_t n_blocks) const;   // M4 prototype: n_blocks distinct blocks fit the pool at once
     // the compact pool's K/V views (same 4-D layout as get_k/get_v, over the pool's cells)
     ggml_tensor * get_k_pool(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v_pool(ggml_context * ctx, int32_t il) const;
@@ -743,6 +744,7 @@ public:
     // WROTE (the pages holding them are re-filled from the mirror), or nullptr.
     ggml_tensor * build_kv_pool_resolve(ggml_context * ctx, ggml_tensor * ids, ggml_tensor * wids, int32_t il) const;
     bool kv_pool_serves(uint32_t n_rows) const;
+    bool kv_pool_holds(uint32_t n_blocks) const;   // M4 prototype: n_blocks distinct blocks fit the pool at once
     // ours: unmap the pool pages of the cells `wids` (a batch that did not resolve through the pool) wrote; nullptr
     // when there is nothing to do (no pool, LLAMA_KV_POOL_DROP=0)
     ggml_tensor * build_kv_pool_drop(ggml_context * ctx, ggml_tensor * wids, int32_t il) const;

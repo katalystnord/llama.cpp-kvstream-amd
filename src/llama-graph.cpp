@@ -155,6 +155,14 @@ static int64_t llama_graph_sel_cand() {
     return c;
 }
 
+// LLAMA_SEL_ALL_BELOW=C (cells, M4 prototype): on the attendance pool, while the context holds at most C cells the
+// list is EVERY cell (exact attention through the pool's resident pages, no scoring); above C the Quest list. The pool
+// is sized to hold C cells (llama-kv-region.cpp), so the full list never evicts a page it claimed in the same launch.
+static int64_t llama_graph_sel_all_below() {
+    static const int64_t c = llama_graph_env_i64("LLAMA_SEL_ALL_BELOW", 0);
+    return c;
+}
+
 // Per-block channel-wise max and min of the cached K, [D*H_kv, n_kv/B] F32 each. The cache is converted to F32 and
 // pooled a chunk of cells at a time so the temporaries stay small at long context. (Prototype: recomputed every
 // step from the whole cache; the selector proper keeps these up to date as cells are written.)
@@ -4036,8 +4044,13 @@ static ggml_tensor * llama_graph_build_sel_attn(
     const int64_t sel_oracle = llama_graph_sel_oracle();
     const int64_t sel_quest  = sel_oracle > 0 ? 0 : llama_graph_sel_quest();
     const int64_t sel_w = sel_oracle > 0 ? sel_oracle : sel_quest;
+    // the full list (LLAMA_SEL_ALL_BELOW): Quest only, on a pool that holds every block of n_kv at once
+    const int64_t sel_all = sel_oracle > 0 ? 0 : llama_graph_sel_all_below();
+    const bool all_cells = sel_all > 0 && sel_w > 0 && wids != nullptr && mctx_cur->has_kv_pool() &&
+            (int64_t) mctx_cur->get_n_kv() <= sel_all &&
+            mctx_cur->kv_pool_holds((uint32_t) ((mctx_cur->get_n_kv() + llama_graph_sel_block() - 1)/llama_graph_sel_block()));
     if (sel_w <= 0 || gctx.cparams.training || gctx.n_tokens > 8 || kq_mask == nullptr || kq_mask->type != GGML_TYPE_F16 ||
-            (int64_t) mctx_cur->get_n_kv() <= sel_w || mctx_cur->get_k_scale(il) != nullptr ||
+            ((int64_t) mctx_cur->get_n_kv() <= sel_w && !all_cells) || mctx_cur->get_k_scale(il) != nullptr ||
             mctx_cur->get_v_scale(il) != nullptr) {
         return nullptr;
     }
@@ -4077,6 +4090,20 @@ static ggml_tensor * llama_graph_build_sel_attn(
         const bool pool = wids != nullptr && mctx_cur->has_kv_pool() &&
                 mctx_cur->kv_pool_serves(1u);   // one list per step, shared by its tokens
         ggml_tensor * kvi = nullptr;   // pool rows, parallel to idx
+        if (all_cells) {
+            // every cell 0..n_kv-1 (n_kv is padded to whole blocks): one list for the step, resolved once into the pool
+            ggml_tensor * one = ggml_cast(ctx0, ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f), n_kv, 1),
+                    GGML_TYPE_I32);                                                     // [n_kv, 1]
+            const auto per_token = [&](ggml_tensor * l) {
+                ggml_tensor * f = ggml_cast(ctx0, l, GGML_TYPE_F32);
+                f = ggml_repeat(ctx0, f, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, n_tps));
+                return ggml_reshape_4d(ctx0, ggml_cast(ctx0, f, GGML_TYPE_I32), n_kv, n_tps, 1, 1);
+            };
+            idx = n_tps == 1 ? ggml_reshape_4d(ctx0, one, n_kv, 1, 1, 1) : per_token(one);
+            ggml_tensor * tbl = mctx_cur->build_kv_pool_resolve(ctx0, ggml_reshape_4d(ctx0, one, n_kv, 1, 1, 1), wids, il);
+            ggml_build_forward_expand(gctx.gf, tbl);
+            kvi = n_tps == 1 ? tbl : per_token(ggml_reshape_2d(ctx0, tbl, n_kv, 1));
+        } else {
         ggml_tensor * kmax = nullptr;
         ggml_tensor * kmin = nullptr;
         if (ggml_tensor * smax = bounds_kept ? mctx_cur->get_ksel(il, true) : nullptr; smax != nullptr && (int64_t) mctx_cur->ksel_block() == B) {
@@ -4191,6 +4218,7 @@ static ggml_tensor * llama_graph_build_sel_attn(
                 kvi = n_tps == 1 ? tbl : per_token(ggml_reshape_2d(ctx0, tbl, B*kb, 1));
             }
         }
+        }   // !all_cells
         if (kvi != nullptr) {
             k_p = ggml_permute(ctx0, mctx_cur->get_k_pool(ctx0, il), 0, 2, 1, 3);
             v_p = ggml_permute(ctx0, mctx_cur->get_v_pool(ctx0, il), 0, 2, 1, 3);

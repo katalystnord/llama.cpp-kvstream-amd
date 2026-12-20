@@ -853,6 +853,10 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                 // per step (shared by the step's tokens), so twice its width leaves room for reuse across steps
                 const uint32_t band = sel_pool ? 2 : 8;
                 uint32_t cells = std::max<uint32_t>(req, band*blocks_row*page);
+                if (sel_pool) {
+                    // M4 prototype: the full list (LLAMA_SEL_ALL_BELOW=C) needs every block of C cells resident at once
+                    cells = std::max<uint32_t>(cells, (uint32_t) std::min<int64_t>(kv_size, sel_env("LLAMA_SEL_ALL_BELOW", 0)));
+                }
                 // round up to whole pages: the pool is addressed in pages of `page` cells (the old shape
                 // padded to the cache's `n_pad`, which #31200 removed -- the cache is no longer padded).
                 cells = GGML_PAD(cells, page);
@@ -1014,6 +1018,15 @@ void llama_kv_cache::kv_pool_invalidate() {
 
 bool llama_kv_cache_context::kv_pool_serves(uint32_t n_rows) const {
     return kv->kv_pool_serves(n_rows);
+}
+
+bool llama_kv_cache::kv_pool_holds(uint32_t n_blocks) const {
+    // the full list (LLAMA_SEL_ALL_BELOW): every distinct block of the context in one launch
+    return kv_pool_page != 0 && n_blocks <= kv_pool_n_pages;
+}
+
+bool llama_kv_cache_context::kv_pool_holds(uint32_t n_blocks) const {
+    return kv->kv_pool_holds(n_blocks);
 }
 
 void llama_kv_cache::grow_regions(uint32_t n_kv, uint32_t n_kv_used, uint32_t first_written) const {
