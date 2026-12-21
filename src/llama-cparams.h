@@ -89,6 +89,9 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    size_t kv_resident_size; // KV streaming, 0 = disabled
+    size_t kv_resident_size_decode; // KV streaming: the pool between prefills, with decode-sized compute buffers; 0 = disabled
+    uint32_t n_tokens_decode;       // the largest batch that runs with the decode-sized compute buffers
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host

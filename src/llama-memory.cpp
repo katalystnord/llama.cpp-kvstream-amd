@@ -106,6 +106,9 @@ ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_back
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, buf] : bufs) {
+        if (!buf) {
+            continue; // a KV stream pool that could not be allocated
+        }
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
 
         if (no_alloc) {
