@@ -62,10 +62,14 @@
 #define GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS 8
 #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_LO   9
 #define GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI  10
-#define GGML_MAX_SRC            12
+// kv-stream (paged K/V, ggml_flash_attn_ext_set_kv_stream) uses 11 (its input) and 12 (the ring)
+#define GGML_FA_EXT_SRC_KV_STREAM          11
+#define GGML_FA_EXT_SRC_KV_RING            12
+#define GGML_MAX_SRC            14
 
 #ifdef __cplusplus
-static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_MAX_SRC,
+static_assert(GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI < GGML_FA_EXT_SRC_KV_STREAM &&
+              GGML_FA_EXT_SRC_KV_STREAM < GGML_FA_EXT_SRC_KV_RING && GGML_FA_EXT_SRC_KV_RING < GGML_MAX_SRC,
               "the fork's FLASH_ATTN_EXT slots must stay inside GGML_MAX_SRC");
 #endif
 #define GGML_MAX_N_THREADS      512
@@ -2321,6 +2325,9 @@ extern "C" {
     //   n_head % ne32      == 0
     //   ne3    % ne33      == 0
     //
+    // A mask with fewer than n_kv columns covers the last mask->ne[0] K/V rows; the rows before them are visible (as a
+    // mask value of 0). Supported by the CPU and CUDA/HIP backends.
+    //
     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2384,6 +2391,88 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
+
+    // A run of consecutive logical pages that are also consecutive in the pool (pool != 0) or in the ring
+    struct ggml_fa_page_run {
+        int32_t page; // first logical page
+        int32_t pos;  // its page in the pool or the ring
+        int32_t n;    // pages
+        int32_t pool;
+    };
+
+    struct ggml_fa_page_runs {
+        int32_t                   n;
+        struct ggml_fa_page_run * runs;
+    };
+
+    // Split attention: another processor attends over K/V rows that come before this op's (e.g. the CPU over pages in
+    // host memory), and the op merges that part's result into its own by log-sum-exp. Before it attends, the op copies Q
+    // (f32, [n_embd_k, n_batch, n_head] contiguous) to q and stores *q_ready = tag[1]; after it attends, it waits until
+    // *out_ready >= tag[1] and merges out (f32, the layout of the result, contiguous) and lse (f32, [n_head*n_batch],
+    // at token*n_head + head). The buffers must be visible to the host and the backend; scale is for the other part.
+    struct ggml_fa_split {
+        float          * q;
+        uint32_t       * q_ready;
+        const float    * out;
+        const float    * lse;
+        const uint32_t * out_ready;
+        float            scale;
+    };
+
+    // What ggml_flash_attn_ext_set_kv_stream turns on (flags)
+    enum ggml_fa_kv_stream_flag {
+        // Paged K/V: k and v hold a pool of pages of page_size rows ([n_embd, n_pool_rows, n_head_kv, 1]), and the
+        // attended sequence is n_pages*page_size rows long (n_kv for the mask). The page table is row `table` of the
+        // input: entry i >= 0 is the pool page that holds logical page i, entry i < 0 means logical page i is page
+        // -1 - entry of the ring (the ring tensor: its K rows from byte 0, its V rows from byte ring_v_offs, both in the
+        // row layout of k and v; may be NULL if no entry is negative).
+        GGML_FA_KV_STREAM_PAGES = 1,
+        // Paged K/V, also as runs (kv->runs, host memory the caller keeps current until the graph is computed): lets a
+        // backend split the attention into contiguous parts (and keeps the graph from being captured).
+        GGML_FA_KV_STREAM_RUNS  = 2,
+        // K/V written by another queue (e.g. a copy engine): the op waits until *ready >= tag[0] before it reads them
+        // (only the ring when paged) and stores *consumed = tag[0] once it no longer needs them. ready and consumed must
+        // be visible to the host and the backend (e.g. pinned host memory).
+        GGML_FA_KV_STREAM_SYNC  = 4,
+        // Split attention (kv->split, see ggml_fa_split), tag[1] its step.
+        GGML_FA_KV_STREAM_SPLIT = 8,
+    };
+
+    // The host-visible addresses a kv-stream FLASH_ATTN_EXT uses, in memory the caller owns and keeps valid (and
+    // current) while graphs that use it exist. Every backend that runs the op (or a copy of its graph) reads the same
+    // addresses, so they must be visible to all of them. Only the members its flags turn on are read.
+    struct ggml_fa_kv_stream {
+        const uint32_t                 * ready;    // SYNC
+        uint32_t                       * consumed; // SYNC
+        const struct ggml_fa_page_runs * runs;     // RUNS
+        struct ggml_fa_split           * split;    // SPLIT
+    };
+
+    // kv-stream: input, I32 [n_cols, n_rows] contiguous, carries what changes per ubatch: row 0 the step tag (tag[0],
+    // and tag[1] with SPLIT), rows 1.. the page tables (row `table`, n_pages entries, n_pages <= n_cols). ring holds the
+    // ring's K and V rows (any type, ggml_nbytes(ring) >= ring_v_offs + its V rows), or NULL. table, n_pages,
+    // page_size, ring and ring_v_offs are only used with PAGES.
+    // The ring is laid out like the K/V it stands in for, and ggml cannot check it (it is raw bytes): a table entry
+    // e < 0 means ring slot -1 - e, whose row r of head h is at K->nb[1]*((-1 - e)*page_size + r) + K->nb[2]*h from
+    // the ring's data (V: the same with V's strides, from ring_v_offs). Backends read ring_v_offs with 16-byte
+    // loads, so keep it a multiple of 16.
+    GGML_API void ggml_flash_attn_ext_set_kv_stream(
+            struct ggml_tensor                * a,
+            struct ggml_tensor                * input,
+            struct ggml_tensor                * ring,
+            int64_t                             ring_v_offs,
+            int32_t                             table,
+            int32_t                             n_pages,
+            int32_t                             page_size,
+            const struct ggml_fa_kv_stream    * kv,
+            uint32_t                            flags);
+
+    // Per-row log-sum-exp output: lse (f32, [n_head*n_batch] at token*n_head + head, in the backend's memory) receives
+    // log(sum(exp(scale*q.k + mask))) of every row, so that results over disjoint K/V can be merged exactly. Written by
+    // the CPU kernels and by the CUDA/HIP kernels that support it (ggml_cuda_flash_attn_ext_writes_lse).
+    GGML_API void ggml_flash_attn_ext_set_lse(
+            struct ggml_tensor * a,
+            float              * lse);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
