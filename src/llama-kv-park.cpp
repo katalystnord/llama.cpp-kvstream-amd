@@ -536,7 +536,8 @@ bool llama_kv_cache::seq_compact(llama_seq_id seq_id) {
 bool llama_kv_cache::can_park() const {
     // shared cells (another cache reads them), a transposed V, or a sliding-window cache, which reuses the cells that fall
     // out of a sequence's window -- another sequence's included -- so it cannot keep cells off limits
-    return n_stream == 1 && other == nullptr && v_cells_impl.use_count() == 1 && !v_trans && n_swa == 0;
+    // KV streaming: cells are rows of streamed pages, not where parking expects them
+    return n_stream == 1 && other == nullptr && v_cells_impl.use_count() == 1 && !v_trans && n_swa == 0 && !stream;
 }
 
 // seq_rm's scan for one sequence, bounded by the parked region (patch-restructure T5: moved out of `seq_rm`).

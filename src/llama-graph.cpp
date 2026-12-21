@@ -947,6 +947,19 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
+
+    // unallocated when unused (gathers, nothing streams)
+    if (self_kv_pages && self_kv_pages->buffer) {
+        mctx->set_input_kv_pages(self_kv_pages);
+    }
+}
+
+// KV streaming: gathers are built for one page layout, and the attention waits only if pages stream
+static bool can_reuse_kv_stream(const llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx) {
+    const llama_kv_stream * stream = mctx->get_kv_stream();
+    return !stream || (inp->kv_synced == stream->synced() && inp->kv_split == stream->split_pages() &&
+            (inp->kv_layout == stream->layout() || inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens ||
+             stream->paged_prefill()));
 }
 
 bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
@@ -960,6 +973,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+
+    res &= can_reuse_kv_stream(this, mctx);
 
     return res;
 }
@@ -1509,6 +1524,10 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     // (set_input_attn_mask guards an unallocated mask internally)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
+    if (inp_attn->self_kv_pages && inp_attn->self_kv_pages->buffer) {
+        mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
+    }
+
     inp_rs->set_extra_input(mctx->get_recr());
 
     inp_rs->set_input_s_copy(mctx->get_recr());
@@ -1527,6 +1546,8 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+
+    res &= can_reuse_kv_stream(inp_attn.get(), mctx->get_attn());
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3521,6 +3542,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
 
+            if (kv_stream_fa.attn) {
+                const llama_kv_stream_attn & ka = *kv_stream_fa.attn;
+                ggml_flash_attn_ext_set_kv_stream(cur, kv_stream_fa.input, ka.ring, ka.ring_v_offs, ka.table, ka.n_pages,
+                        llama_kv_stream::page_size, ka.fa, ka.flags);
+                kv_stream_fa = {};
+            }
+
             if (kq_derived_cur.cell_pos) {
                 ggml_flash_attn_ext_add_kq_derived(cur, kq_derived_cur.cell_pos, kq_derived_cur.tok_lo, kq_derived_cur.tok_hi);
                 res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_DERIVED, cur, il});
@@ -3746,6 +3774,13 @@ std::unique_ptr<llm_graph_input_attn_kv> llm_graph_context::build_attn_inp_kv_im
     inp->self_k_rot = mctx_cur->get_k_rot();
     inp->self_v_rot = mctx_cur->get_v_rot();
 
+    inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
+    if (const llama_kv_stream * stream = mctx_cur->get_kv_stream()) {
+        inp->kv_layout = stream->layout();
+        inp->kv_synced = stream->synced();
+        inp->kv_split  = stream->split_pages();
+    }
+
     return inp;
 }
 
@@ -3814,6 +3849,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
     ggml_tensor * v;
+    llama_kv_stream_attn kv_attn;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3829,24 +3865,30 @@ ggml_tensor * llm_graph_context::build_attn(
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        if (inp->self_kv_pages) {
+            kv_attn = mctx_cur->get_kv_stream_attn(ctx0, gf, il, n_tokens);
+            k = kv_attn.k;
+            v = kv_attn.v;
+        } else {
+            k = mctx_cur->get_k(ctx0, il);
+            v = mctx_cur->get_v(ctx0, il);
 
-        // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
-        // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
-        // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
-        // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
-        // cannot stage exports no proc address and the hook is null.
-        if (mctx_cur->kv_stage_active()) {
-            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
-            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
-            // through `view_src`), so the buffer comes from the root.
-            const ggml_tensor * k_root = k;
-            while (k_root->view_src != nullptr) {
-                k_root = k_root->view_src;
-            }
-            if (declare != nullptr && k_root->buffer != nullptr) {
-                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
+            // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
+            // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
+            // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
+            // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
+            // cannot stage exports no proc address and the hook is null.  (kv-stream refuses windowed caches.)
+            if (mctx_cur->kv_stage_active()) {
+                static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+                // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+                // through `view_src`), so the buffer comes from the root.
+                const ggml_tensor * k_root = k;
+                while (k_root->view_src != nullptr) {
+                    k_root = k_root->view_src;
+                }
+                if (declare != nullptr && k_root->buffer != nullptr) {
+                    declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
+                }
             }
         }
     }
@@ -3854,9 +3896,43 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    // split attention: the GPU attends the rows after the CPU's, so its mask covers at most those (the CPU's rows are
+    // older than every query token, so visible)
+    ggml_tensor * kq_mask_attn = kq_mask;
+    if (kv_attn.split) {
+        const int64_t n_gpu = (int64_t) mctx_cur->get_n_kv() - kv_attn.split_rows;
+        if (kq_mask->ne[0] > n_gpu) {
+            kq_mask_attn = ggml_view_4d(ctx0, kq_mask, n_gpu, kq_mask->ne[1], kq_mask->ne[2], kq_mask->ne[3],
+                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], (kq_mask->ne[0] - n_gpu)*ggml_element_size(kq_mask));
+        }
+    }
+
+    // KV streaming: the attention reads the pool through the layer's page table, and waits for the streamed pages
+    // (applied by build_attn_mha to the node it creates, before the derived mask)
+    if (inp->self_kv_pages && kv_attn.flags) {
+        kv_stream_fa = { inp->self_kv_pages, &kv_attn };
+    }
+    if (kv_attn.split) {
+        kv_attn.split->scale = kq_scale;
+    }
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_attn, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
+
+    // note: build_attn_mha already expanded the node, so its kv-stream sources have to be added to the graph explicitly
+    if (inp->self_kv_pages) {
+        const auto & fa = res->get_fused_nodes().back();
+        GGML_ASSERT((fa.op == LLM_FUSED_OP_FLASH_ATTN || fa.op == LLM_FUSED_OP_FLASH_ATTN_DERIVED) && fa.il == il);
+        GGML_ASSERT(kv_stream_fa.attn == nullptr && "build_attn_mha did not take the kv-stream sources");
+        if (kv_attn.flags) {
+            GGML_ASSERT(fa.tensor->src[GGML_FA_EXT_SRC_KV_STREAM] == inp->self_kv_pages);
+            ggml_build_forward_expand(gf, inp->self_kv_pages);
+            if (kv_attn.ring) {
+                ggml_build_forward_expand(gf, kv_attn.ring);
+            }
+        }
+    }
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);

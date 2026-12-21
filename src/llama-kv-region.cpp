@@ -1262,6 +1262,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::kv_memory_breakdown
     // (a pool mirror that is really host RAM, and a windowed buffer that only commits its resident share), so
     // it walks the buffers itself instead of calling the helper.
     for (const auto & [ctx, buf] : ctxs_bufs.bufs) {
+        if (!buf) {
+            // KV streaming: a pool resize that did not fit leaves the pool's buffers released
+            continue;
+        }
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
 
         // wip/kv-residency (TODO #118) B-A: in pool mode the CELL-INDEXED tensors are the pool's pinned host
@@ -1294,6 +1298,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::kv_memory_breakdown
         } else {
             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
             ret[buft] += ggml_backend_buffer_get_size(buf.get());
+        }
+    }
+
+    // kv-stream: the host store and the device slots are the stream's own buffers, outside ctxs_bufs
+    if (stream) {
+        for (const auto & [buft, size] : stream->memory_breakdown()) {
+            ret[buft] += size;
         }
     }
 

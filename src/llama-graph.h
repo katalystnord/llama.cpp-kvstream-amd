@@ -19,6 +19,7 @@ struct ggml_tensor;
 
 struct llama_cparams;
 struct llama_layer;
+struct llama_kv_stream_attn;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
@@ -466,6 +467,13 @@ public:
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+
+    // KV streaming: page tables, I32 [n_kv/page_size, n_layer], the step tag, I32 [1], and what the graph was built for:
+    // the page layout (gathers) and whether the attention waits for streamed pages
+    ggml_tensor * self_kv_pages = nullptr;
+    uint64_t      kv_layout     = 0;
+    bool          kv_synced     = false;
+    uint32_t      kv_split      = 0; // pages the CPU attends (split attention), which shape the page table
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -1287,6 +1295,15 @@ struct llm_graph_context {
     // so any other consumer of the mask keeps working and simply forces the packed mask to be
     // materialized by the allocator (it has a consumer, hence it is allocated and filled).
     mutable std::map<const ggml_tensor *, llm_graph_kq_derived> kq_derived;
+
+    // KV streaming: what build_attn() hands to the next flash attention node build_attn_mha() creates, applied right
+    // after creating it (ggml_flash_attn_ext_set_kv_stream), so that the derived mask is attached to a paged node and
+    // checked against its logical columns, not the pool's rows
+    struct kv_stream_fa_pending {
+        ggml_tensor                * input = nullptr;
+        const llama_kv_stream_attn * attn  = nullptr;
+    };
+    mutable kv_stream_fa_pending kv_stream_fa;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
