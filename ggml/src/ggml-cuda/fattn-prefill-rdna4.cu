@@ -1,4 +1,5 @@
-// Prefill attention for head size 256, GQA 6, on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V.
+// Prefill attention for head size 256, GQA 6, on RDNA4 WMMA (gfx1201), over q8_0 K and q8_0 or q4_0 V, or q4_0 K and
+// q4_0 V (template k_q4).
 //
 // The design packs the GQA heads and transposes the score product:
 //   * Rows are (query token, head) pairs of one KV head, 16 per wave: a block of PP_NW waves covers 16 * PP_NW rows,
@@ -80,7 +81,7 @@ static __device__ __forceinline__ uint2 ppq_ld8(const char * p) {
     return make_uint2((uint32_t) v, (uint32_t) (v >> 32));
 }
 
-// byte offset of the 8 quants of dims 8 g .. 8 g + 7 in a row, and of their block's scale
+// byte offset of the 8 quants of dims 8 g .. 8 g + 7 in a q8_0 (q8) or q4_0 row, and of their block's scale (K and V)
 template <bool v_q8>
 static __device__ __forceinline__ int ppq_v_quants(const int g) {
     return v_q8 ? 34 * (g / 4) + 2 + 8 * (g % 4) : 18 * (g / 4) + 2 + 8 * (g % 2);
@@ -96,7 +97,7 @@ static __device__ __forceinline__ int ppq_vi(const int tid, const int j) {
     return (tid + PPQ_NT - PPQ_K3) % PPQ_NT + j * PPQ_NT;
 }
 
-template <bool v_q8>
+template <bool v_q8, bool k_q4>
 static __device__ __forceinline__ void ppq_load(ppq_raw & r, const int tid, const int kv0, const int n_kv,
         const char * Kh, const int64_t k_nb1, const char * Vh, const int64_t v_nb1) {
 #pragma unroll
@@ -106,7 +107,7 @@ static __device__ __forceinline__ void ppq_load(ppq_raw & r, const int tid, cons
         const int k = kv0 + key;
         r.kq[j] = make_uint2(0, 0);
         if (i < PP_TILE * (PP_D / 8) && k < n_kv) {
-            r.kq[j] = ppq_ld8(Kh + (int64_t) kv0 * k_nb1 + (key * (int) k_nb1 + 34 * (p / 4) + 2 + 8 * (p % 4)));
+            r.kq[j] = ppq_ld8(Kh + (int64_t) kv0 * k_nb1 + (key * (int) k_nb1 + ppq_v_quants<!k_q4>(p)));
         }
     }
 #pragma unroll
@@ -141,12 +142,26 @@ static __device__ __forceinline__ void ppq_q8(const uint2 q, const uint16_t d, u
     out[3] = __builtin_bit_cast(uint32_t, (ppq_h2(u1, 0x0c030c02u, 0x00FF00FFu) - off) * d2);
 }
 
+// 8 q4_0 quants of dims 8 g .. 8 g + 7 (the low nibbles of (u0, u1) for g % 4 < 2, the high ones otherwise) times the
+// scale d, as f16 pairs: 1024 + nibble minus 1032 exactly, times d rounded once
+static __device__ __forceinline__ void ppq_q4(const uint2 q, const uint16_t d, const int g, uint32_t out[4]) {
+    const int      shift = g % 4 >= 2 ? 4 : 0; // dims 16..31 of a block are the high nibbles
+    const pp_half2 d2    = __builtin_bit_cast(pp_half2, (uint32_t) d * 0x10001u);
+    const pp_half2 off   = {(_Float16) 1032.0f, (_Float16) 1032.0f};
+    const uint32_t w0 = q.x >> shift, w1 = q.y >> shift;
+    out[0] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c010c00u, 0x000F000Fu) - off) * d2);
+    out[1] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c030c02u, 0x000F000Fu) - off) * d2);
+    out[2] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c010c00u, 0x000F000Fu) - off) * d2);
+    out[3] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c030c02u, 0x000F000Fu) - off) * d2);
+}
+
 // The scales and the mask are read here, from cache lines the prefetch brought in. The reads are unconditional (indices
 // clamped, values selected after) so that they are issued together: guarded reads become branches, each with a wait.
-template <bool v_q8>
+template <bool v_q8, bool k_q4>
 static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int tid, const int kv0, const int n_kv,
         const int n_q, const int q0, const char * Kh, const int64_t k_nb1, const char * Vh, const int64_t v_nb1,
-        const char * mask, const int64_t mask_nb1, const int * cell_pos, const int * tok_lo, const int * tok_hi,
+        const char * mask, const int64_t mask_nb1, const int mask_start,
+        const int * cell_pos, const int * tok_lo, const int * tok_hi,
         _Float16 * sK, _Float16 * sV, _Float16 * sM) {
     const char * Kt = Kh + (int64_t) kv0 * k_nb1;
     const char * Vt = Vh + (int64_t) kv0 * v_nb1;
@@ -157,7 +172,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
     for (int j = 0; j < PPQ_KP; ++j) {
         const int i = min(tid + j * PPQ_NT, PP_TILE * (PP_D / 8) - 1);
         const int key = min(i / (PP_D / 8), kl), p = i % (PP_D / 8);
-        kd[j] = *(const ppq_u16_a2 *) (Kt + (key * (int) k_nb1 + 34 * (p / 4)));
+        kd[j] = *(const ppq_u16_a2 *) (Kt + (key * (int) k_nb1 + ppq_v_scale<!k_q4>(p)));
     }
 #pragma unroll
     for (int j = 0; j < PPQ_VP; ++j) {
@@ -180,8 +195,8 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
 #pragma unroll
         for (int j = 0; j < PPQ_MP; ++j) {
             const int i = min(tid + j * PPQ_NT, PP_BQ * PP_TILE - 1);
-            const int t = min(q0 + i / PP_TILE, n_q - 1), k = kv0 + min(i % PP_TILE, kl);
-            md[j] = ((const uint16_t *) (mask + (int64_t) t * mask_nb1))[k];
+            const int t = min(q0 + i / PP_TILE, n_q - 1), k = max(kv0 + min(i % PP_TILE, kl), mask_start);
+            md[j] = ((const uint16_t *) (mask + (int64_t) t * mask_nb1))[k - mask_start];
         }
     }
 
@@ -192,7 +207,11 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
             const int key = i / (PP_D / 8), p = i % (PP_D / 8);
             // keys past n_kv: zero quants (r) and scale
             uint32_t k4[4];
-            ppq_q8(r.kq[j], key <= kl ? kd[j] : 0, k4);
+            if constexpr (k_q4) {
+                ppq_q4(r.kq[j], key <= kl ? kd[j] : 0, p, k4);
+            } else {
+                ppq_q8(r.kq[j], key <= kl ? kd[j] : 0, k4);
+            }
             *(uint4 *) (sK + key * PP_KSTR + 8 * p) = make_uint4(k4[0], k4[1], k4[2], k4[3]);
         }
     }
@@ -208,14 +227,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
                 if constexpr (v_q8) {
                     ppq_q8(r.vq[j][e], d, pk[e]);
                 } else {
-                    const int      shift = g % 4 >= 2 ? 4 : 0; // dims 16..31 of a block are the high nibbles
-                    const pp_half2 d2    = __builtin_bit_cast(pp_half2, (uint32_t) d * 0x10001u);
-                    const pp_half2 off   = {(_Float16) 1032.0f, (_Float16) 1032.0f};
-                    const uint32_t w0 = r.vq[j][e].x >> shift, w1 = r.vq[j][e].y >> shift;
-                    pk[e][0] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c010c00u, 0x000F000Fu) - off) * d2);
-                    pk[e][1] = __builtin_bit_cast(uint32_t, (ppq_h2(w0, 0x0c030c02u, 0x000F000Fu) - off) * d2);
-                    pk[e][2] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c010c00u, 0x000F000Fu) - off) * d2);
-                    pk[e][3] = __builtin_bit_cast(uint32_t, (ppq_h2(w1, 0x0c030c02u, 0x000F000Fu) - off) * d2);
+                    ppq_q4(r.vq[j][e], d, g, pk[e]);
                 }
             }
             // transposed: dim rows, a key pair per dword
@@ -234,7 +246,7 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
             uint16_t m = 0;
             if (key > kl) {
                 m = 0xFC00; // -inf
-            } else if ((cell_pos || mask) && q0 + t < n_q) {
+            } else if ((cell_pos || (mask && kv0 + key >= mask_start)) && q0 + t < n_q) {
                 m = md[j];
             }
             ((uint16_t *) sM)[i] = m;
@@ -244,17 +256,17 @@ static __device__ __forceinline__ void ppq_store(const ppq_raw & r, const int ti
 #endif // PP_RDNA4
 
 // Q: f32, token t head h at Q + t * q_nb1 + h * q_nb2 (bytes). K: q8_0 rows of PP_D, key k of KV head g at
-// K + k * k_nb1 + g * k_nb2 (bytes); V: q8_0 or q4_0 likewise. mask: f16, token t key k at mask + t * mask_nb1 (bytes)
-// + 2 k; may be null. cell_pos, tok_lo, tok_hi: the derived mask, used instead of mask when not null.
+// K + k * k_nb1 + g * k_nb2 (bytes), or q4_0 rows with k_q4 (V then q4_0 too); V: q8_0 or q4_0 likewise. mask: f16, token t key k >= mask_start at
+// mask + t * mask_nb1 (bytes) + 2 (k - mask_start), keys before mask_start visible (a narrow mask); may be null. cell_pos, tok_lo, tok_hi: the derived mask, used instead of mask when not null.
 // dst: f32 [n_q][n_heads][PP_D]. lse: f32 [n_q][n_heads], base 2, of what dst holds; first: the first part.
 // 6 waves per SIMD (at most 240 VGPRs): two blocks per WGP
-template <bool v_q8>
+template <bool v_q8, bool k_q4 = false>
 __launch_bounds__(PP_NW * 32, 6)
 static __global__ void pp_attn_q(
         const char * __restrict__ Q, const int64_t q_nb1, const int64_t q_nb2,
         const char * __restrict__ K, const int64_t k_nb1, const int64_t k_nb2,
         const char * __restrict__ V, const int64_t v_nb1, const int64_t v_nb2,
-        const char * __restrict__ mask, const int64_t mask_nb1,
+        const char * __restrict__ mask, const int64_t mask_nb1, const int mask_start,
         const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
         float * __restrict__ dst, float * __restrict__ lse, const bool first,
         const int n_q, const int n_kv, const int n_heads, const float scale) {
@@ -281,7 +293,7 @@ static __global__ void pp_attn_q(
     const char * Vh = V + (int64_t) kvh * v_nb2;
 
     ppq_raw raw;
-    ppq_load<v_q8>(raw, tid, 0, n_kv, Kh, k_nb1, Vh, v_nb1);
+    ppq_load<v_q8, k_q4>(raw, tid, 0, n_kv, Kh, k_nb1, Vh, v_nb1);
 
     // Q fragments: dims 16 * ks + 8 * h + 0..7 of this lane's row, in base-2 logit units
     pp_half8 qf[PP_D / 16];
@@ -306,12 +318,12 @@ static __global__ void pp_attn_q(
     float l_run = 0.0f;      // the sum of p over this lane's keys
 
     for (int kv0 = 0; kv0 < n_kv; kv0 += PP_TILE) {
-        ppq_store<v_q8>(raw, tid, kv0, n_kv, n_q, q0, Kh, k_nb1, Vh, v_nb1, mask, mask_nb1, cell_pos, tok_lo, tok_hi,
-            sK, sV, sM);
+        ppq_store<v_q8, k_q4>(raw, tid, kv0, n_kv, n_q, q0, Kh, k_nb1, Vh, v_nb1, mask, mask_nb1, mask_start, cell_pos, tok_lo,
+            tok_hi, sK, sV, sM);
         pp_lds_barrier();
         // the next tile's loads are in flight during this tile's math
         if (kv0 + PP_TILE < n_kv) {
-            ppq_load<v_q8>(raw, tid, kv0 + PP_TILE, n_kv, Kh, k_nb1, Vh, v_nb1);
+            ppq_load<v_q8, k_q4>(raw, tid, kv0 + PP_TILE, n_kv, Kh, k_nb1, Vh, v_nb1);
         }
 
 #pragma unroll
@@ -414,8 +426,8 @@ static __global__ void pp_attn_q(
         *lrow = M == -INFINITY ? -INFINITY : M + log2f(wa + wb);
     }
 #else
-    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2, mask, mask_nb1, cell_pos, tok_lo, tok_hi,
-        dst, lse, first, n_q, n_kv, n_heads, scale);
+    GGML_UNUSED_VARS(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2, mask, mask_nb1, mask_start, cell_pos, tok_lo,
+        tok_hi, dst, lse, first, n_q, n_kv, n_heads, scale);
     NO_DEVICE_CODE;
 #endif // PP_RDNA4
 }
@@ -463,8 +475,13 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
         return false;
     }
 
-    if (Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_Q8_0 || (V->type != GGML_TYPE_Q8_0 && V->type != GGML_TYPE_Q4_0) ||
-        dst->type != GGML_TYPE_F32) {
+    // instances: q8_0 K with q8_0 or q4_0 V, q4_0 K with q4_0 V. Here (contiguous K/V) q4_0 K only with
+    // GGML_CUDA_RDNA4_K_Q4_0=1, so that a plain q4_0 cache keeps the kernels it was measured with; the kv-stream paged
+    // prefill (ggml_cuda_pp_attn_part) takes it regardless.
+    static const bool q4k = pp_env_flag("GGML_CUDA_RDNA4_K_Q4_0", false);
+    const bool kv_ok = (K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0)) ||
+                       (q4k && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0);
+    if (Q->type != GGML_TYPE_F32 || !kv_ok || dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (Q->ne[0] != PP_D || K->ne[0] != PP_D || V->ne[0] != PP_D || K->ne[2] == 0 || Q->ne[2] != PP_GQA * K->ne[2] ||
@@ -491,6 +508,31 @@ bool ggml_cuda_flash_attn_ext_prefill_rdna4_applies(const int device, const ggml
         }
     }
     return true;
+}
+
+void ggml_cuda_pp_attn_part(cudaStream_t stream, ggml_type type_K, ggml_type type_V,
+        const char * Q, int64_t q_nb1, int64_t q_nb2,
+        const char * K, int64_t k_nb1, int64_t k_nb2,
+        const char * V, int64_t v_nb1, int64_t v_nb2,
+        const char * mask, int64_t mask_nb1, int mask_start,
+        const int * cell_pos, const int * tok_lo, const int * tok_hi,
+        float * dst, float * lse, bool first, int n_q, int n_kv, int n_q_heads, int n_kv_heads, float scale) {
+    GGML_ASSERT(n_q_heads == PP_GQA * n_kv_heads);
+    const dim3 grid((unsigned) ((n_q + PP_BQ - 1) / PP_BQ), (unsigned) n_kv_heads, 1);
+    if (type_K == GGML_TYPE_Q4_0) {
+        GGML_ASSERT(type_V == GGML_TYPE_Q4_0);
+        pp_attn_q<false, true><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
+            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
+    } else if (type_V == GGML_TYPE_Q8_0) {
+        GGML_ASSERT(type_K == GGML_TYPE_Q8_0);
+        pp_attn_q<true><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
+            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
+    } else {
+        GGML_ASSERT(type_V == GGML_TYPE_Q4_0);
+        pp_attn_q<false><<<grid, PP_NW * 32, 0, stream>>>(Q, q_nb1, q_nb2, K, k_nb1, k_nb2, V, v_nb1, v_nb2,
+            mask, mask_nb1, mask_start, cell_pos, tok_lo, tok_hi, dst, lse, first, n_q, n_kv, n_q_heads, scale);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -523,14 +565,18 @@ void ggml_cuda_flash_attn_ext_prefill_rdna4(ggml_backend_cuda_context & ctx, ggm
         const char * Vp = (const char *) V->data + (int64_t) k0 * V->nb[1];
         const char * mp = mask_data ? mask_data + (int64_t) k0 * sizeof(half) : nullptr;
         const int  * cpp = cp ? cp + k0 : nullptr;
-        if (V->type == GGML_TYPE_Q8_0) {
+        if (K->type == GGML_TYPE_Q4_0) {
+            pp_attn_q<false, true><<<grid, PP_NW * 32, 0, stream>>>(
+                (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
+                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+        } else if (V->type == GGML_TYPE_Q8_0) {
             pp_attn_q<true><<<grid, PP_NW * 32, 0, stream>>>(
                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
-                mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
         } else {
             pp_attn_q<false><<<grid, PP_NW * 32, 0, stream>>>(
                 (const char *) Q->data, Q->nb[1], Q->nb[2], Kp, K->nb[1], K->nb[2], Vp, V->nb[1], V->nb[2],
-                mp, mask_nb1, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
+                mp, mask_nb1, 0, cpp, lo, hi, (float *) dst->data, lse.get(), k0 == 0, n_q, n, (int) Q->ne[2], scale);
         }
     }
     CUDA_CHECK(cudaGetLastError());
