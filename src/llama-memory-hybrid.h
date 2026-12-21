@@ -47,7 +47,11 @@ public:
 
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+
+                            /* KV streaming of the attention layers, see llama_kv_cache */
+                   size_t   attn_stream_resident_size = 0,
+                   size_t   attn_stream_resident_size_decode = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -84,6 +88,9 @@ public:
 
     // llama_memory_i: the attention cache's Hadamard rotation entries
     uint32_t graph_extra_entries() const override;
+    llama_kv_stream * get_kv_stream() override;
+    bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) override;
+    bool kv_stream_needs_resize(uint32_t n_tokens) const override;
 
     uint32_t n_layers_in_file() const override;
 

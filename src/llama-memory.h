@@ -15,6 +15,8 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+class llama_kv_stream;
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -186,6 +188,18 @@ struct llama_memory_i {
     // leafs per layer, ~560 entries of a 1944-entry budget).  Counted from the tensors the cache really
     // created, so there is no second copy of the predicate to keep in sync.
     virtual uint32_t graph_extra_entries() const { return 0; }
+    // KV streaming (llama-kv-stream.h), null if this memory does not stream
+    virtual llama_kv_stream * get_kv_stream() { return nullptr; }
+
+    // KV streaming: resize the pool of resident pages to the pages that fit in resident_size bytes (between batches);
+    // false if this memory does not stream. decode: resident_size also holds the device slots, sized to the pages that
+    // stream once a batch of n_tokens is placed, plus some headroom
+    virtual bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens = 0) {
+        (void) resident_size; (void) decode; (void) n_tokens; return false;
+    }
+
+    // KV streaming: after a decode resize, whether a batch of n_tokens more could stream more pages than the slots hold
+    virtual bool kv_stream_needs_resize(uint32_t n_tokens) const { (void) n_tokens; return false; }
 
     // number of layers whose K/V are in the --kv-offload-dir file
     virtual uint32_t n_layers_in_file() const { return 0; }

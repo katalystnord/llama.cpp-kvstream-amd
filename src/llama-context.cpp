@@ -15,6 +15,7 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-stream.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1097,6 +1098,31 @@ llama_context::llama_context(
                                       "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
     }
 
+    cparams.kv_resident_size = params.kv_resident_size;
+    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
+    cparams.n_tokens_decode         = std::min(params.n_tokens_decode > 0 ? params.n_tokens_decode : 4u, cparams.n_ubatch);
+
+    if (cparams.kv_resident_size > 0 && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+        throw std::runtime_error("KV streaming requires Flash Attention to be enabled explicitly");
+    }
+
+    // KV streaming attends through page tables (ggml_flash_attn_ext_set_kv_stream), which do not combine with kv_rows
+    if (cparams.kv_resident_size > 0) {
+        cparams.auto_fkvr = false;
+    }
+
+    // KV streaming and this tree's other KV placements are alternatives: the resident window (--kv-window) and the
+    // attendance pool (--kv-attendance-pool) place the same cache another way.
+    if (cparams.kv_resident_size > 0 && (cparams.kv_resident_cells != 0 || cparams.kv_region_pool != 0)) {
+        throw std::runtime_error("KV streaming (--kv-stream) cannot be combined with --kv-window or --kv-attendance-pool");
+    }
+
+    // KV streaming: the paged kernels read the derived kq mask (prefill-shaped batches, as everywhere) and the packed
+    // one (decode, and the GPU part of split attention, whose mask is a narrowed view); the packed mask is reserved.
+    if (cparams.kv_resident_size > 0) {
+        cparams.kq_mask_packed_reserve = 1;
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
@@ -1339,6 +1365,16 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        // KV streaming with host-resident MoE experts (-ncmoe arms the expert slab): the slab's views never release
+        // memory, so the pool's trade with the compute buffers between prefills would gain nothing. The two run
+        // together with one fixed resident size: the decode size is the prefill size, so there is no trade.
+        // Measured on Qwen3.6 35B-A3B (-ncmoe 22): decode within 1-5 % of dense, agreement at 90K 99.0 %.
+        if (cparams.kv_resident_size > 0 && !model.moe_host_expert_bytes.empty() && cparams.kv_resident_size_decode != 0) {
+            LLAMA_LOG_INFO("%s: KV streaming with host-resident MoE experts: resident size fixed at %zu MiB\n",
+                    __func__, cparams.kv_resident_size >> 20);
+            cparams.kv_resident_size_decode = 0;
+        }
+
         // wip/slab-ring-region (issue #164): auto-size the transport region (per GPU).  It only has to keep the
         // prefill staging fed; too large and it evicts more arena on each wide pass.  Capped at 1/4 of the smallest
         // staging device's VRAM so it scales down on a small card, and the region is one global carve on a split, so
@@ -1462,6 +1498,27 @@ llama_context::llama_context(
             }
         }
 
+        // KV streaming: page moves are queued on the stream of the backend that computes the graphs
+        if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
+            for (auto & backend : backends) {
+                if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
+                    kv_stream->set_backend(backend.get(), model.hparams.n_head());
+                }
+            }
+            if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
+                LLAMA_LOG_WARN("%s: the decode KV budget (%zu MiB) is smaller than the prefill budget (%zu MiB): decode has "
+                        "the smaller compute buffers, so this only keeps fewer pages resident between prefills\n", __func__,
+                        cparams.kv_resident_size_decode/(1024*1024), cparams.kv_resident_size/(1024*1024));
+            }
+        } else if (cparams.kv_resident_size > 0 && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            throw std::runtime_error("KV streaming is not supported by this model's memory");
+        }
+
+        if (cparams.kv_resident_size_decode > 0 && params.ctx_other) {
+            phase_leader = params.ctx_other;
+            phase_leader->phase_followers.push_back(this);
+        }
+
         sched_reserve();
 
         // wip/first-prefill-latency: reserve the wide prefill work region in the slab BEFORE the MoE
@@ -1538,6 +1595,11 @@ llama_context::~llama_context() {
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    }
+
+    if (phase_leader) {
+        auto & f = phase_leader->phase_followers;
+        f.erase(std::remove(f.begin(), f.end(), this), f.end());
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -1993,6 +2055,14 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
+    // KV streaming trades compute memory for pool pages at each phase switch (switch_phase): the leader shrinks and
+    // regrows its compute buffers and a follower reserves its own decode-sized graphs, so neither can live in
+    // buffers that the other one resizes
+    if (cparams.kv_resident_size_decode > 0 || parent->get_cparams().kv_resident_size_decode > 0) {
+        LLAMA_LOG_INFO("%s: KV streaming trades the compute buffers per phase, not sharing them\n", __func__);
+        return nullptr;
+    }
+
     bool ok = parent->sched != nullptr && parent->backend_ptrs.size() == backend_ptrs.size();
 
     for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
@@ -2020,13 +2090,49 @@ void llama_context::sched_sync_family() {
     }
 }
 
-void llama_context::sched_reserve() {
+bool llama_context::switch_phase(bool decode, uint32_t n_tokens_next) {
+    if (decode == phase_decode) {
+        return true;
+    }
+    synchronize();
+    const bool streams = memory && memory->get_kv_stream();
+    if (decode) {
+        // the followers' compute buffers shrink first, then ours, then the pool grows into what they freed
+        for (llama_context * f : phase_followers) {
+            f->switch_phase(true, n_tokens_next);
+        }
+    } else if (streams) {
+        // the pool shrinks before the prefill buffers come back (a follower grows its own on its next prefill)
+        if (!memory->resize_kv_stream(cparams.kv_resident_size, false)) {
+            // without a pool the graphs cannot be reserved: the batch that retries the pool reserves them
+            phase_decode       = decode;
+            sched_need_reserve = true;
+            return false;
+        }
+    }
+    phase_decode       = decode;
+    sched_need_reserve = true;
+    if (decode && !model.no_alloc()) {
+        // the compute buffers only grow (ggml_gallocr_reserve_n) and the scheduler is reused (sched_new), so the decode
+        // reserve alone keeps the prefill-sized buffers: release them so the decode reserve sizes them down and the
+        // pool grows into what they held
+        drop_compute_buffers();
+    }
+    sched_reserve(true);
+    if (decode && streams) {
+        return memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_next);
+    }
+    return true;
+}
+
+void llama_context::sched_reserve(bool quiet) {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
 
     if (!sched_need_reserve) {
         return;
     }
+    const ggml_log_level log_level = quiet ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
 
     // a reserve builds, allocates AND resolves a graph, so it must run under THIS context's view slot: the
     // reserve can happen with no alt-state change, i.e. without going through sched_alt_select()
@@ -2034,7 +2140,7 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
-    LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+    llama_log_internal(log_level, "%s: reserving ...\n", __func__);
 
     synchronize();
 
@@ -2122,6 +2228,26 @@ void llama_context::sched_reserve() {
 
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
+
+    // between prefills (kv_resident_size_decode): buffers for decode batches only; decode() switches back to the
+    // prefill buffers before a larger batch
+    if (phase_decode) {
+        const uint32_t n_tokens_dec = std::min(n_tokens, cparams.n_tokens_decode);
+        if (!graph_reserve(n_tokens_dec, n_seqs, n_tokens_dec, mctx.get(), model.no_alloc())) {
+            throw std::runtime_error("failed to allocate compute decode buffers");
+        }
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (!model.no_alloc()) {
+                backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+            }
+            if (backend_buf_exp_size[i] > 1) {
+                llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB (decode)\n", __func__,
+                        ggml_backend_buft_name(backend_buft[i]), backend_buf_exp_size[i] / 1024.0 / 1024.0);
+            }
+        }
+        llama_log_internal(log_level, "%s: reserve took %.2f ms\n", __func__, (ggml_time_us() - t_start_us_l)/1000.0);
+        return;
+    }
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
@@ -2255,7 +2381,7 @@ void llama_context::sched_reserve() {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
         }
         if (backend_buf_exp_size[i] > 1) {
-            LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+            llama_log_internal(log_level, "%s: %10s compute buffer size = %8.2f MiB\n", __func__,
                     ggml_backend_buft_name(buft),
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
@@ -2299,8 +2425,11 @@ void llama_context::sched_reserve() {
         // anyway, at a wide ubatch.  `scripts/gate-two-lane-prefill.sh` pins the refusal (and its `--self-test`
         // is this defect).
         const bool is_host_expert = !model.moe_host_expert_bytes.empty() || cparams.moe_cache_size > 0;
+        // KV streaming places the pages of one ubatch at a time (prepare_stream, the copy engine's step tags), so two
+        // prefill ubatches in flight at once would attend pages placed for the other one: refused, single lane
+        const bool kv_stream_on = cparams.kv_resident_size > 0;
         if (lanes_req && n_gpu >= 2 && !cparams.pipeline_parallel && !model.no_alloc() &&
-                !is_draft_ctx && !is_host_expert) {
+                !is_draft_ctx && !is_host_expert && !kv_stream_on) {
             cparams.prefill_lanes = 2;
 
             gf_res_prev_lane.reset(new llm_graph_result(max_nodes));
@@ -2336,10 +2465,10 @@ void llama_context::sched_reserve() {
             // engine on device-resident experts -- the same shared per-device arena state, hence the same
             // refusal (r502).
             fprintf(stderr, "%s: warning: --two-lane-prefill (-tlp) ignored (n_gpu = %d, pipeline_parallel = %d, draft = %d, "
-                    "host_experts = %d, moe_cache = %d, no_alloc = %d)\n",
+                    "host_experts = %d, moe_cache = %d, no_alloc = %d, kv_stream = %d)\n",
                     __func__, n_gpu, cparams.pipeline_parallel, (int) is_draft_ctx,
                     (int) !model.moe_host_expert_bytes.empty(), (int) (cparams.moe_cache_size > 0),
-                    (int) model.no_alloc());
+                    (int) model.no_alloc(), (int) kv_stream_on);
         }
     }
 
@@ -2372,7 +2501,7 @@ void llama_context::sched_reserve() {
             return diff ? format("%d / %d", v_pp, v_tg) : format("%d", v_pp);
         };
 
-        LLAMA_LOG_INFO("%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
+        llama_log_internal(log_level, "%s: graph%s: nodes = %s, splits = %s, input objects = %s, input tensors = %s\n",
                 __func__,
                 diff ? format(" (pp bs=%d, tg bs=%d)", n_tokens, n_seqs).c_str() : "",
                 val(n_nodes_pp, n_nodes_tg).c_str(),
@@ -2383,7 +2512,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_end_us = ggml_time_us();
 
-    LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
+    llama_log_internal(log_level, "%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us_l)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
@@ -4939,6 +5068,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         kq_mask_multiseq_seen = true;
         sched_need_reserve = true;
         LLAMA_LOG_INFO("%s: a batch of several sequences the derived kq mask cannot serve - re-reserving with the packed kq mask\n", __func__);
+    }
+
+    // kv_resident_size_decode: decode batches run with decode-sized compute buffers and a larger KV stream pool. The
+    // memory is traded in the order that never needs both: the pool shrinks before the prefill buffers come back, and
+    // grows after the compute buffers shrank.
+    // The first switch waits for a prefill (or a restored state): small batches before one (a warmup) may run before a
+    // draft context has allocated its buffers, which the decode pool would take.
+    if (cparams.kv_resident_size_decode > 0) {
+        const bool decode_batch = n_tokens_all <= cparams.n_tokens_decode;
+        phase_seen_prefill = phase_seen_prefill || !decode_batch;
+        const llama_kv_stream * kv_stream = memory->get_kv_stream();
+        bool has_pool = true;
+        if (decode_batch != phase_decode && phase_seen_prefill) {
+            has_pool = switch_phase(decode_batch, n_tokens_all);
+        } else if ((kv_stream && !kv_stream->has_pool()) || (phase_decode && memory->kv_stream_needs_resize(n_tokens_all))) {
+            // a pool that could not be allocated earlier, or a context that outgrew the decode slots (split the same
+            // budget again): allocate the phase's pool, and rebuild the graphs, whose views point into the old one
+            synchronize();
+            has_pool = phase_decode ? memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_all)
+                                    : memory->resize_kv_stream(cparams.kv_resident_size, false);
+            for (auto & res : gf_res_prev) {
+                if (res) {
+                    res->reset();
+                }
+            }
+            gf_res_prev_active = nullptr;
+        }
+        if (!has_pool) {
+            // the budget does not fit (logged): nothing of this batch ran, and the cache keeps its pages in host memory
+            return -2;
+        }
     }
 
     sched_reserve();
@@ -8558,6 +8718,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
 
+    // a restored context counts as a prefill for the phase switches (kv_resident_size_decode)
+    phase_seen_prefill = true;
+
     return io.n_bytes();
 }
 
@@ -8572,6 +8735,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        phase_seen_prefill = true;
     }
 
     return io.n_bytes();
@@ -8993,6 +9160,9 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_offload_dir              =*/ nullptr,
+        /*.kv_resident_size            =*/ 0,
+        /*.kv_resident_size_decode     =*/ 0,
+        /*.n_tokens_decode             =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

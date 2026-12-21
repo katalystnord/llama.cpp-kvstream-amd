@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-stream.h"
 #include "llama-memory.h"
 
 #include <functional>
@@ -141,7 +142,11 @@ public:
 
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+
+        // KV streaming (llama-kv-stream.h): device bytes for resident pages, 0 = disabled
+                     size_t   stream_resident_size = 0,
+                     size_t   stream_resident_size_decode = 0);
 
     ~llama_kv_cache();
 
@@ -219,6 +224,13 @@ public:
     void kv_pool_bytes(size_t & vram, size_t & ram) const override;
 
     uint32_t n_layers_in_file() const override;
+
+    llama_kv_stream * get_kv_stream() override { return stream.get(); }
+    bool resize_kv_stream(size_t resident_size, bool decode, uint32_t n_tokens) override;
+    bool kv_stream_needs_resize(uint32_t n_tokens) const override;
+
+    // KV streaming: the pages attended once a batch of n_tokens is placed (at most)
+    uint32_t kv_stream_pages_next(uint32_t n_tokens) const;
 
     // state write/load
 
@@ -321,6 +333,11 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
+    // KV streaming: what layer il attends (see llama_kv_stream)
+    // ubatches the paged decode kernel takes read the pool through a page table, larger ones a gather of the pages
+    llama_kv_stream_attn get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_kv, uint32_t n_tokens,
+            const slot_info & sinfo) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -349,6 +366,9 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // KV streaming: place the pages of an applied ubatch that is about to be computed
+    void prepare_stream(const slot_info & sinfo, uint32_t n_kv);
+
     //
     // input API
     //
@@ -361,6 +381,10 @@ public:
 
     // llama_memory_i: the graph entries (nodes + leafs) the Hadamard rotation adds to every graph
     uint32_t graph_extra_entries() const override;
+    // KV streaming: the kv-stream input (ggml_flash_attn_ext_set_kv_stream), the step tags and the page tables of all
+    // layers, I32 [max(n_pages, 2), 1 + n_layer] (llama_kv_stream::set_input); nullptr without streaming
+    ggml_tensor * build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const;
+    void          set_input_kv_pages(ggml_tensor * dst, uint32_t n_kv) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
@@ -552,6 +576,8 @@ private:
             uint32_t n_embd_k_gqa, uint32_t n_embd_v_gqa, ggml_backend_dev_t dev_layer, bool has_v,
             const char * name_tag);
     void kv_pool_init_tables(bool no_alloc, const char * func);
+    // their buffer types: with KV streaming the buffers are null after a pool that could not be allocated
+    std::vector<ggml_backend_buffer_type_t> ctxs_bufts;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
@@ -597,6 +623,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // KV streaming, null if disabled
+    std::unique_ptr<llama_kv_stream> stream;
 
     size_t total_size() const;
 
@@ -705,6 +734,9 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+    // KV streaming (see llama_kv_cache::get_kv_stream_attn)
+    const llama_kv_stream * get_kv_stream() const;
+    llama_kv_stream_attn get_kv_stream_attn(ggml_context * ctx, ggml_cgraph * gf, int32_t il, uint32_t n_tokens) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
@@ -723,6 +755,9 @@ public:
 
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
+
+    ggml_tensor * build_input_kv_pages(ggml_context * ctx) const;
+    void          set_input_kv_pages(ggml_tensor * dst) const;
 
     void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;

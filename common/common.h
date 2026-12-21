@@ -810,6 +810,9 @@ struct common_params {
     // PER-TYPE crossing resolved in ggml: 5 columns for Q4_K/Q5_K, 8 for Q6_K/IQ4_XS/Q8_0).  Below its own
     // crossing the family is SLOWER (see ENVIRONMENT.md §7.6 and GREEDY-PURITY.md §91).
     int32_t wmma_verify = 0;
+    bool   kv_stream        = false; // KV streaming [EXPERIMENTAL]: keep the context in host memory, kv_resident_size of it on the GPU
+    size_t kv_resident_size = 0;     // device bytes for resident K/V pages
+    size_t kv_resident_size_decode = 0; // device bytes for resident K/V pages between prefills, 0 = kv_resident_size
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
