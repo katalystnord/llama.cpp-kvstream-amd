@@ -48,7 +48,11 @@ public:
 
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+
+                            /* KV streaming of the attention cache (the indexer cache stays resident) */
+                   size_t   attn_stream_resident_size = 0,
+                   size_t   attn_stream_resident_size_decode = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

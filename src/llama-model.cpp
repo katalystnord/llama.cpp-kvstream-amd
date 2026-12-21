@@ -4189,7 +4189,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* kv_pool           */ params.kv_pool,
             /* kv_pool_cells     */ params.kv_pool_cells,
             /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
-            /* filter_attn_mmap  */ std::move(filter_attn_mmap));
+            /* filter_attn_mmap  */ std::move(filter_attn_mmap),
+            /* attn_stream_size  */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size,
+            /* attn_stream_size_decode */ params.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? 0 : cparams.kv_resident_size_decode);
     }
 
     return new llama_memory_hybrid(
