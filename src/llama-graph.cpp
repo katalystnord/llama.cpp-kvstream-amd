@@ -3867,28 +3867,25 @@ ggml_tensor * llm_graph_context::build_attn(
 
         if (inp->self_kv_pages) {
             kv_attn = mctx_cur->get_kv_stream_attn(ctx0, gf, il, n_tokens);
-            k = kv_attn.k;
-            v = kv_attn.v;
-        } else {
-            k = mctx_cur->get_k(ctx0, il);
-            v = mctx_cur->get_v(ctx0, il);
+        }
+        k = inp->self_kv_pages ? kv_attn.k : mctx_cur->get_k(ctx0, il);
+        v = inp->self_kv_pages ? kv_attn.v : mctx_cur->get_v(ctx0, il);
 
-            // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
-            // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
-            // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
-            // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
-            // cannot stage exports no proc address and the hook is null.  (kv-stream refuses windowed caches.)
-            if (mctx_cur->kv_stage_active()) {
-                static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
-                // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
-                // through `view_src`), so the buffer comes from the root.
-                const ggml_tensor * k_root = k;
-                while (k_root->view_src != nullptr) {
-                    k_root = k_root->view_src;
-                }
-                if (declare != nullptr && k_root->buffer != nullptr) {
-                    declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
-                }
+        // wip/adaptive-kv-stream-comparison (DESIGN-overlapped-kv.md §2.5): declare this layer's K/V views to the
+        // overlapped KV stage.  This is the ONE seam every model in the delivery passes through, and the views'
+        // `data` pointers are the stable per-layer keys `launch_fattn` resolves.  `kv_stage_active()` is false on
+        // every cache that is not windowed, so a default run does not even reach the resolver; a provider that
+        // cannot stage exports no proc address and the hook is null.
+        if (mctx_cur->kv_stage_active()) {
+            static const llama_kv_stage_declare_fn declare = llama_kv_stage_declare_hook();
+            // `k`/`v` are VIEWS of the cache tensor, and a view does not carry the buffer (ggml resolves it
+            // through `view_src`), so the buffer comes from the root.
+            const ggml_tensor * k_root = k;
+            while (k_root->view_src != nullptr) {
+                k_root = k_root->view_src;
+            }
+            if (declare != nullptr && k_root->buffer != nullptr) {
+                declare(k_root->buffer, mctx_cur, il, k->data, v->data, k, v);
             }
         }
     }
