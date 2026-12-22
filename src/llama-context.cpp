@@ -15,7 +15,6 @@
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
 #include "llama-kv-cache-iswa.h"
-#include "llama-kv-stream.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1098,30 +1097,7 @@ llama_context::llama_context(
                                       "dense form (opt-in: LLAMA_KV_ROWS_DISABLE=0; INVARIANTS.md r359)");
     }
 
-    cparams.kv_resident_size = params.kv_resident_size;
-    cparams.kv_resident_size_decode = params.kv_resident_size_decode;
-    cparams.n_tokens_decode         = std::min(params.n_tokens_decode > 0 ? params.n_tokens_decode : 4u, cparams.n_ubatch);
-
-    if (cparams.kv_resident_size > 0 && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
-        throw std::runtime_error("KV streaming requires Flash Attention to be enabled explicitly");
-    }
-
-    // KV streaming attends through page tables (ggml_flash_attn_ext_set_kv_stream), which do not combine with kv_rows
-    if (cparams.kv_resident_size > 0) {
-        cparams.auto_fkvr = false;
-    }
-
-    // KV streaming and this tree's other KV placements are alternatives: the resident window (--kv-window) and the
-    // attendance pool (--kv-attendance-pool) place the same cache another way.
-    if (cparams.kv_resident_size > 0 && (cparams.kv_resident_cells != 0 || cparams.kv_region_pool != 0)) {
-        throw std::runtime_error("KV streaming (--kv-stream) cannot be combined with --kv-window or --kv-attendance-pool");
-    }
-
-    // KV streaming: the paged kernels read the derived kq mask (prefill-shaped batches, as everywhere) and the packed
-    // one (decode, and the GPU part of split attention, whose mask is a narrowed view); the packed mask is reserved.
-    if (cparams.kv_resident_size > 0) {
-        cparams.kq_mask_packed_reserve = 1;
-    }
+    kv_stream_init_params(params);
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -1498,26 +1474,7 @@ llama_context::llama_context(
             }
         }
 
-        // KV streaming: page moves are queued on the stream of the backend that computes the graphs
-        if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
-            for (auto & backend : backends) {
-                if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
-                    kv_stream->set_backend(backend.get(), model.hparams.n_head());
-                }
-            }
-            if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
-                LLAMA_LOG_WARN("%s: the decode KV budget (%zu MiB) is smaller than the prefill budget (%zu MiB): decode has "
-                        "the smaller compute buffers, so this only keeps fewer pages resident between prefills\n", __func__,
-                        cparams.kv_resident_size_decode/(1024*1024), cparams.kv_resident_size/(1024*1024));
-            }
-        } else if (cparams.kv_resident_size > 0 && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-            throw std::runtime_error("KV streaming is not supported by this model's memory");
-        }
-
-        if (cparams.kv_resident_size_decode > 0 && params.ctx_other) {
-            phase_leader = params.ctx_other;
-            phase_leader->phase_followers.push_back(this);
-        }
+        kv_stream_attach(params);
 
         sched_reserve();
 
@@ -2088,41 +2045,6 @@ void llama_context::sched_sync_family() {
             ggml_backend_sched_synchronize(child->sched.get());
         }
     }
-}
-
-bool llama_context::switch_phase(bool decode, uint32_t n_tokens_next) {
-    if (decode == phase_decode) {
-        return true;
-    }
-    synchronize();
-    const bool streams = memory && memory->get_kv_stream();
-    if (decode) {
-        // the followers' compute buffers shrink first, then ours, then the pool grows into what they freed
-        for (llama_context * f : phase_followers) {
-            f->switch_phase(true, n_tokens_next);
-        }
-    } else if (streams) {
-        // the pool shrinks before the prefill buffers come back (a follower grows its own on its next prefill)
-        if (!memory->resize_kv_stream(cparams.kv_resident_size, false)) {
-            // without a pool the graphs cannot be reserved: the batch that retries the pool reserves them
-            phase_decode       = decode;
-            sched_need_reserve = true;
-            return false;
-        }
-    }
-    phase_decode       = decode;
-    sched_need_reserve = true;
-    if (decode && !model.no_alloc()) {
-        // the compute buffers only grow (ggml_gallocr_reserve_n) and the scheduler is reused (sched_new), so the decode
-        // reserve alone keeps the prefill-sized buffers: release them so the decode reserve sizes them down and the
-        // pool grows into what they held
-        drop_compute_buffers();
-    }
-    sched_reserve(true);
-    if (decode && streams) {
-        return memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_next);
-    }
-    return true;
 }
 
 void llama_context::sched_reserve(bool quiet) {
@@ -5070,35 +4992,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_INFO("%s: a batch of several sequences the derived kq mask cannot serve - re-reserving with the packed kq mask\n", __func__);
     }
 
-    // kv_resident_size_decode: decode batches run with decode-sized compute buffers and a larger KV stream pool. The
-    // memory is traded in the order that never needs both: the pool shrinks before the prefill buffers come back, and
-    // grows after the compute buffers shrank.
-    // The first switch waits for a prefill (or a restored state): small batches before one (a warmup) may run before a
-    // draft context has allocated its buffers, which the decode pool would take.
-    if (cparams.kv_resident_size_decode > 0) {
-        const bool decode_batch = n_tokens_all <= cparams.n_tokens_decode;
-        phase_seen_prefill = phase_seen_prefill || !decode_batch;
-        const llama_kv_stream * kv_stream = memory->get_kv_stream();
-        bool has_pool = true;
-        if (decode_batch != phase_decode && phase_seen_prefill) {
-            has_pool = switch_phase(decode_batch, n_tokens_all);
-        } else if ((kv_stream && !kv_stream->has_pool()) || (phase_decode && memory->kv_stream_needs_resize(n_tokens_all))) {
-            // a pool that could not be allocated earlier, or a context that outgrew the decode slots (split the same
-            // budget again): allocate the phase's pool, and rebuild the graphs, whose views point into the old one
-            synchronize();
-            has_pool = phase_decode ? memory->resize_kv_stream(cparams.kv_resident_size_decode, true, n_tokens_all)
-                                    : memory->resize_kv_stream(cparams.kv_resident_size, false);
-            for (auto & res : gf_res_prev) {
-                if (res) {
-                    res->reset();
-                }
-            }
-            gf_res_prev_active = nullptr;
-        }
-        if (!has_pool) {
-            // the budget does not fit (logged): nothing of this batch ran, and the cache keeps its pages in host memory
-            return -2;
-        }
+    if (!kv_stream_prepare_batch(n_tokens_all)) {
+        // the budget does not fit (logged): nothing of this batch ran, and the cache keeps its pages in host memory
+        return -2;
     }
 
     sched_reserve();

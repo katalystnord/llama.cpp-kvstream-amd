@@ -626,6 +626,10 @@ private:
 
     // KV streaming, null if disabled
     std::unique_ptr<llama_kv_stream> stream;
+    uint32_t kv_stream_plan(size_t stream_resident_size, size_t stream_resident_size_decode, uint32_t kv_size, ggml_type type_k,
+            ggml_type type_v, uint32_t n_layer, const layer_filter_cb & filter, bool unsupported, uint32_t & n_slots_decode) const;
+    // zero restored cells where they live (host store or pool slot)
+    void kv_stream_zero_cells(const slot_info & sinfo, uint32_t strm);
 
     size_t total_size() const;
 

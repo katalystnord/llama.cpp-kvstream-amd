@@ -666,6 +666,13 @@ private:
     // false: the phase's KV stream pool could not be allocated (logged); the cache has no pool until a batch retries
     bool switch_phase(bool decode, uint32_t n_tokens_next);
 
+    // KV streaming (llama-context-kv-stream.cpp): the constructor's parameters and checks, then (with the memory created)
+    // the page moves' backend and the phase leader
+    void kv_stream_init_params(const llama_context_params & params);
+    void kv_stream_attach(const llama_context_params & params);
+    // before a batch: switch the phase and resize the pool where needed; false as switch_phase
+    bool kv_stream_prepare_batch(uint32_t n_tokens_all);
+
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
