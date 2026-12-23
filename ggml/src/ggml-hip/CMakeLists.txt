@@ -46,7 +46,6 @@ endif()
 find_package(hip     REQUIRED)
 find_package(hipblas REQUIRED)
 find_package(rocblas REQUIRED)
-find_package(hsa-runtime64 REQUIRED) # copy engine (copy-engine.cu)
 
 if (GGML_HIP_RCCL)
     find_package(rccl REQUIRED)
@@ -255,9 +254,9 @@ if (GGML_HIP_RCCL)
     target_link_libraries(ggml-hip PRIVATE ggml-base roc::rccl)
 endif()
 
-target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas hsa-runtime64::hsa-runtime64)
+target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
 
-# Direct ROCr/HSA SDMA copies serve the streamed KV-stage fills (block 0014), so the HIP backend
+# Direct ROCr/HSA SDMA copies serve the streamed KV-stage fills (block 0014) and kv-stream (copy-engine.cu), so the HIP backend
 # depends on the HSA runtime directly.  A shared library inherits it through libamdhip64's runtime
 # dependency, but a static project-library build does not: the executable's link line must name
 # libhsa-runtime64 or the linker refuses the archive's HSA symbols (issue #610).  The HSA calls are
