@@ -227,8 +227,6 @@ struct cache {
             stream->set_input(input, n_kv);
             tag       = ((int32_t *) input->data)[0];
             split_tag = ((int32_t *) input->data)[1];
-        } else {
-            tag = ((const uint32_t *) stream->ready(0))[0]; // read below, once the layer is published
         }
 
         for (uint32_t il = 0; il < n_layer; ++il) {

@@ -188,6 +188,7 @@ llama_build(test-qsa-multiseq-purity.cpp)
 # multi-sequence gate/beta fusion regression (issue #204): no model needed, skips without a CUDA device
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
+llama_build_and_test(test-fa-gqa.cpp LINK ggml LABEL "main behavior backend")
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 # draft-aware -sm layer fit balance helper (PR #627): CPU-only, no model/GPU needed.
 llama_build_and_test(test-fit-draft-balance.cpp LABEL "main behavior")
