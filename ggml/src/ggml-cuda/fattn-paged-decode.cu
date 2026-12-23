@@ -36,11 +36,27 @@ static bool pd_q4k_contiguous() {
 }
 
 static pd_sync pd_get_sync(const ggml_tensor * dst) {
-    const int32_t * tag = ggml_flash_attn_ext_get_tag(dst);
-    if (!tag) {
-        return {};
+    pd_sync sync;
+    if (const int32_t * tag = ggml_flash_attn_ext_get_tag(dst)) {
+        sync.tag      = tag;
+        sync.ready    = ggml_flash_attn_ext_get_ready(dst);
+        sync.consumed = ggml_flash_attn_ext_get_consumed(dst);
     }
-    return { tag, ggml_flash_attn_ext_get_ready(dst), ggml_flash_attn_ext_get_consumed(dst) };
+    if (const int32_t * waves = ggml_flash_attn_ext_get_waves(dst)) {
+        sync.waves = waves;
+        sync.slots = ggml_flash_attn_ext_kvs(dst)->wave_slots;
+    }
+    return sync;
+}
+
+static __global__ void pd_sync_wait(const pd_sync sync) {
+    sync.wait();
+    // Make the producer's writes visible to the kernels that follow on this stream.
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+static __global__ void pd_sync_release(const pd_sync sync) {
+    sync.release();
 }
 
 // Shapes of the paged decode kernel, with up to max_nb query tokens.
@@ -331,7 +347,10 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     const int32_t * table = ggml_flash_attn_ext_is_paged(dst) ? ggml_flash_attn_ext_get_pages(dst) : nullptr;
     const pd_kv kv_k = { (const char *) K->data, table, ggml_flash_attn_ext_get_ring_k(dst), (int64_t) K->nb[1], (int64_t) K->nb[2] };
     const pd_kv kv_v = { (const char *) V->data, table, ggml_flash_attn_ext_get_ring_v(dst), (int64_t) V->nb[1], (int64_t) V->nb[2] };
-    const pd_sync sync = pd_get_sync(dst);
+    pd_sync sync = pd_get_sync(dst);
+    // with waves one launch per range of pages, each going on from the partial results of the one before; the ranges are
+    // graph input, so a captured graph serves every step
+    const int n_waves = std::max(1, ggml_flash_attn_ext_n_waves(dst));
 
     // reserved after dst by ggml_cuda_fattn_paged_decode_alloc_size()
     float  * O_part  = (float *)  ((char *) dst->data + sh.dst_size);
@@ -376,6 +395,8 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     } \
 } while (0)
 #define PD_LAUNCH(M, P, MT) PD_LAUNCH_D(M, P, MT, false)
+    for (int wave = 0; wave < n_waves; ++wave) {
+    sync.wave = wave;
     if (sel) {
         // the shapes below, paged and with the f16 mask
         if (M_TILES == 1) {
@@ -400,6 +421,10 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
         // 5 query tokens (30 rows) in one 32-row tile
         if (table) { PD_LAUNCH(2, true, 8); } else { PD_LAUNCH(2, false, 8); }
     }
+    if (sync.waves && sync.enabled()) {
+        pd_sync_release<<<1, 1, 0, stream>>>(sync); // the wave's slot; without waves, pd_combine releases the ring
+    }
+    }
 #undef PD_LAUNCH
 #undef PD_LAUNCH_SEL
 #undef PD_LAUNCH_D
@@ -411,7 +436,7 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
         lse = (float *) ((char *) ML_part + sh.ml_size);
     }
     pd_combine<<<dim3(nb * gqa, n_heads), PD_D, 0, stream>>>(O_part, ML_part, n_splits, n_tiles * R,
-        (char *) dst->data, dst->nb[1], dst->nb[2], sync, lse, gqa);
+        (char *) dst->data, dst->nb[1], dst->nb[2], sync.waves ? pd_sync() : sync, lse, gqa);
     CUDA_CHECK(cudaGetLastError());
     if (sel) {
         const ggml_fa_kv_stream * kvs = ggml_flash_attn_ext_kvs(dst);
@@ -439,7 +464,28 @@ void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggm
     const pd_prefill_scratch scratch(ctx.device, dst);
     float * acc_lse = (float *) ((char *) dst->data + scratch.dst_size);
 
-    ggml_cuda_fattn_sync_wait(ctx, dst);
+    pd_sync sync = pd_get_sync(dst);
+    const bool waves = sync.waves != nullptr;
+    if (!waves) {
+        ggml_cuda_fattn_sync_wait(ctx, dst);
+    }
+    // the wave whose slot the next ring run is in: release the one before it, and wait for it
+    int wave = -1;
+    auto next_wave = [&](int w) {
+        if (!waves || !sync.enabled() || w == wave) {
+            return;
+        }
+        if (wave >= 0) {
+            sync.wave = wave;
+            pd_sync_release<<<1, 1, 0, stream>>>(sync);
+        }
+        if (w >= 0) {
+            sync.wave = w;
+            pd_sync_wait<<<1, 1, 0, stream>>>(sync);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        wave = w;
+    };
 
     float scale;
     memcpy(&scale, dst->op_params, sizeof(float));
@@ -470,6 +516,9 @@ void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggm
         for (int i = 0; i < runs->n; ++i) {
             const ggml_fa_page_run & r = runs->runs[i];
             GGML_ASSERT(r.pool || ring_k);
+            if (!r.pool) {
+                next_wave(r.wave);
+            }
             for (int off = 0; off < r.n; off += chunk) {
                 const int n = std::min(chunk, r.n - off);
                 attend(r.pool ? (const char *) K->data : ring_k, r.pool ? (const char *) V->data : ring_v,
@@ -484,17 +533,11 @@ void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggm
     }
     GGML_ASSERT(!first && "paged prefill without K/V");
 
-    ggml_cuda_fattn_sync_release(ctx, dst);
-}
-
-static __global__ void pd_sync_wait(const pd_sync sync) {
-    sync.wait();
-    // Make the producer's writes visible to the kernels that follow on this stream.
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-}
-
-static __global__ void pd_sync_release(const pd_sync sync) {
-    sync.release();
+    if (waves) {
+        next_wave(-1);
+    } else {
+        ggml_cuda_fattn_sync_release(ctx, dst);
+    }
 }
 
 void ggml_cuda_fattn_sync_wait(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {

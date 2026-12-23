@@ -2398,6 +2398,7 @@ extern "C" {
         int32_t pos;  // its page in the pool or the ring
         int32_t n;    // pages
         int32_t pool;
+        int32_t wave; // with WAVES, of a ring run: the wave that brings it (a run is in one wave)
     };
 
     struct ggml_fa_page_runs {
@@ -2440,6 +2441,15 @@ extern "C" {
         // attention weight of logical page i, summed over the query rows (-1 for a skipped page), then
         // *weights_ready = tag[2]. Both must be visible to the host and the backend.
         GGML_FA_KV_STREAM_SELECT = 16,
+        // Waves (with PAGES): the ring is smaller than the pages that stream, and holds wave_slots slots that are filled
+        // again and again while the op runs. The op attends the logical pages in n_waves ranges, one after the other;
+        // with SYNC it waits before a range until its slot is filled and releases the slot after it, instead of waiting
+        // for the whole ring. The page table is followed by 1 + n_waves entries: the number of the first wave (it counts
+        // up by one per wave, over all ops), then the logical page where each range ends (the first one starts at 0; a
+        // range may be empty: there is nothing to wait for or to release). Wave number w uses slot w % wave_slots: it is
+        // filled when (int32_t) (ready[slot] - (w + 1)) >= 0, and the op stores consumed[slot] = w + 1 to release it.
+        // Table entries count ring pages from the start of the ring, not of the slot.
+        GGML_FA_KV_STREAM_WAVES = 32,
     };
 
     // a page table entry: nothing attends the logical page
@@ -2449,12 +2459,14 @@ extern "C" {
     // current) while graphs that use it exist. Every backend that runs the op (or a copy of its graph) reads the same
     // addresses, so they must be visible to all of them. Only the members its flags turn on are read.
     struct ggml_fa_kv_stream {
-        const uint32_t                 * ready;    // SYNC
-        uint32_t                       * consumed; // SYNC
+        const uint32_t                 * ready;    // SYNC; with WAVES [wave_slots]
+        uint32_t                       * consumed; // SYNC; with WAVES [wave_slots]
         const struct ggml_fa_page_runs * runs;     // RUNS
         struct ggml_fa_split           * split;    // SPLIT
         float                          * weights;       // SELECT, [n_pages]
         uint32_t                       * weights_ready; // SELECT
+        int32_t                          n_waves;       // WAVES, read when the op is built (at most 65535)
+        int32_t                          wave_slots;    // WAVES, a power of two: wave numbers wrap
     };
 
     // kv-stream: input, I32 [n_cols, n_rows] contiguous, carries what changes per ubatch: row 0 the step tag (tag[0],

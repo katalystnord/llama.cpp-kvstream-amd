@@ -21,6 +21,12 @@ Experimental: `LLAMA_KV_STREAM_SELECT=N` reads all pages only once every `LLAMA_
 copies less, but it is approximate: a page that becomes important is missed until the next full read. Off by default,
 and not tested on a GPU yet.
 
+Experimental: `LLAMA_KV_STREAM_WAVE=24,4` streams through one small ring (4 slots of 24 pages) instead of two buffers
+that each hold everything a layer streams. The buffers grow with the context, the ring does not, so more pages stay
+resident at the same `--kv-resident-mib-decode`, and a small budget works at any context. The result is the same
+attention. Only for models whose prompt reading attends the pages in place (6 query heads per KV head, such as
+Qwen3.8). Off by default, and not tested on a GPU yet.
+
 ## Branches
 
 | Branch | What it adds | State |

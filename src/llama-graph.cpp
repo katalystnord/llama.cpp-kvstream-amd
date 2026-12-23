@@ -981,7 +981,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 static bool can_reuse_kv_stream(const llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx) {
     const llama_kv_stream * stream = mctx->get_kv_stream();
     return !stream || (inp->kv_synced == stream->synced() && inp->kv_split == stream->split_pages() &&
-            inp->kv_selects == stream->selects() &&
+            inp->kv_selects == stream->selects() && inp->kv_waves == stream->n_waves() &&
             (inp->kv_layout == stream->layout() || inp->self_k_idxs->ne[0] <= llama_kv_stream::decode_max_tokens ||
              stream->paged_prefill()));
 }
@@ -3884,6 +3884,7 @@ std::unique_ptr<llm_graph_input_attn_kv> llm_graph_context::build_attn_inp_kv_im
         inp->kv_synced = stream->synced();
         inp->kv_split  = stream->split_pages();
         inp->kv_selects = stream->selects();
+        inp->kv_waves   = stream->n_waves();
     }
 
     return inp;

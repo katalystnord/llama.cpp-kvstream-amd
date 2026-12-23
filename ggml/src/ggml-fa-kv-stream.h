@@ -3,7 +3,8 @@
 
 // GGML_OP_FLASH_ATTN_EXT with kv-stream (ggml_flash_attn_ext_set_kv_stream) and the log-sum-exp output
 //   op_params: 0 scale, 1 max_bias, 2 logit_softcap, 3 prec, 4 n_kv_max, 5 indexed bias (upstream), 6 page size,
-//              7-8 struct ggml_fa_kv_stream * (host), 9 page table row of the input, 10 n_pages, 11 flags,
+//              7-8 struct ggml_fa_kv_stream * (host), 9 page table row of the input, 10 n_pages,
+//              11 flags (low 16 bits) and the number of waves (high 16 bits),
 //              12-13 byte offset of the ring's V rows, 14-15 per-row log-sum-exp output (ggml_flash_attn_ext_set_lse)
 //   src: 5 kv_rows, 6-7 indexed bias table and indices (upstream), 8-10 derived kq mask (rdna-boosts),
 //        11 the kv-stream input (tag in row 0, page tables after), 12 the ring (K rows, then V rows)
@@ -18,7 +19,12 @@
 #define GGML_FA_SRC_RING        GGML_FA_EXT_SRC_KV_RING
 
 static inline uint32_t ggml_flash_attn_ext_kvs_flags(const struct ggml_tensor * t) {
-    return t->src[GGML_FA_SRC_KVS] ? (uint32_t) t->op_params[GGML_FA_PARAM_KVS_FLAGS] : 0;
+    return t->src[GGML_FA_SRC_KVS] ? (uint32_t) t->op_params[GGML_FA_PARAM_KVS_FLAGS] & 0xffff : 0;
+}
+
+// the ranges of pages the op attends one after the other (GGML_FA_KV_STREAM_WAVES), 0 without waves
+static inline int32_t ggml_flash_attn_ext_n_waves(const struct ggml_tensor * t) {
+    return t->src[GGML_FA_SRC_KVS] ? (int32_t) ((uint32_t) t->op_params[GGML_FA_PARAM_KVS_FLAGS] >> 16) : 0;
 }
 
 static inline const struct ggml_fa_kv_stream * ggml_flash_attn_ext_kvs(const struct ggml_tensor * t) {
@@ -88,4 +94,9 @@ static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
 static inline const int32_t * ggml_flash_attn_ext_get_pages(const struct ggml_tensor * t) {
     const struct ggml_tensor * in = t->src[GGML_FA_SRC_KVS];
     return (const int32_t *) ((const char *) in->data + t->op_params[GGML_FA_PARAM_PAGES_ROW]*in->nb[1]);
+}
+
+// with waves, what follows the page table: the number of the op's first wave, then the end page of each range
+static inline const int32_t * ggml_flash_attn_ext_get_waves(const struct ggml_tensor * t) {
+    return ggml_flash_attn_ext_n_waves(t) > 0 ? ggml_flash_attn_ext_get_pages(t) + ggml_flash_attn_ext_n_pages(t) : NULL;
 }

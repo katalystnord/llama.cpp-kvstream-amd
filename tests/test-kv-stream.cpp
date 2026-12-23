@@ -216,7 +216,8 @@ struct cache {
     void graph(const std::vector<uint32_t> & cells, uint32_t n_kv) {
         const bool gather = cells.size() > llama_kv_stream::decode_max_tokens && !stream->paged_prefill();
 
-        const int64_t nc = std::max<int64_t>(n_kv/page - stream->split_pages(), 3);
+        const int32_t n_waves = stream->n_waves();
+        const int64_t nc = std::max<int64_t>(n_kv/page - stream->split_pages() + (n_waves > 0 ? 1 + n_waves : 0), 3);
         ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
         ggml_context_ptr ictx { ggml_init(params) };
         ggml_tensor * input = ggml_new_tensor_2d(ictx.get(), GGML_TYPE_I32, nc, 1 + n_layer);
@@ -255,17 +256,45 @@ struct cache {
             } else {
                 table = (const int32_t *) input->data + (1 + il)*nc;
             }
-            if (stream->synced()) {
+            const ggml_fa_kv_stream * fa = stream->fa_kv_stream(il);
+            assert(fa->n_waves == n_waves);
+            if (stream->synced() && n_waves == 0) {
                 wait([&]() { return load(stream->ready(il)) >= n_tag; });
                 assert(gather || tag == n_tag);
             }
 
-            const ggml_fa_kv_stream * fa = stream->fa_kv_stream(il);
             if (stream->selects()) {
                 check_selection(il, table, n_kv/page);
             }
+            // waves: the ranges after the table cover it, and each one's ring pages are in the slot of its number
+            const uint32_t n_table = n_kv/page - stream->split_pages();
+            const uint32_t slots   = stream->ring_slots();
+            const uint32_t w_pages = stream->n_ring()/slots;
+            int32_t  wave = -1;
+            uint32_t end  = 0; // first table entry after the wave
+            uint32_t number = 0;
+            const auto next_wave = [&]() {
+                if (wave >= 0) {
+                    store(fa->consumed + number % slots, number + 1);
+                }
+                if (++wave < n_waves) {
+                    number = (uint32_t) table[n_table] + wave;
+                    assert(wave > 0 || number == n_wave_next);
+                    assert((uint32_t) table[n_table + 1 + wave] > end);
+                    end = table[n_table + 1 + wave];
+                    wait([&]() { return (int32_t) (load(fa->ready + number % slots) - (number + 1)) >= 0; });
+                    n_wave_next++;
+                }
+            };
             uint32_t n_stream = 0;
             for (uint32_t p = stream->split_pages(); p < n_kv/page; ++p) {
+                if (n_waves > 0 && p - stream->split_pages() == end) {
+                    next_wave();
+                    assert(wave < n_waves);
+                }
+                if (n_waves > 0 && table[p - stream->split_pages()] < 0 && table[p - stream->split_pages()] != GGML_FA_PAGE_SKIP) {
+                    assert((uint32_t) (-1 - table[p - stream->split_pages()])/w_pages == number % slots);
+                }
                 if (!gather) {
                     n_stream += table[p - stream->split_pages()] < 0 && table[p - stream->split_pages()] != GGML_FA_PAGE_SKIP;
                 }
@@ -308,12 +337,21 @@ struct cache {
             if (stream->split_pages() > 0) {
                 wait([&]() { return load(split->out_ready) >= split_tag; });
             }
+            if (n_waves > 0) {
+                assert(wave == n_waves - 1 && end == n_table);
+                next_wave();
+            }
             assert(gather || (n_stream > 0) == stream->synced());
             if (!gather && !stream->selects()) {
                 // the page runs of prefill: every used page once, where the table says it is
                 std::vector<uint8_t> covered(n_kv/page, 0);
-                for (int32_t i = 0; i < stream->page_runs()->n && stream->split_pages() == 0; ++i) {
-                    const auto & r = stream->page_runs()->runs[i];
+                for (int32_t i = 0; cells.size() > llama_kv_stream::decode_max_tokens && i < fa->runs->n && stream->split_pages() == 0; ++i) {
+                    const auto & r = fa->runs->runs[i];
+                    if (n_waves > 0 && !r.pool) {
+                        // a run is in one wave, the one that holds its pages
+                        assert(r.wave < n_waves && (r.wave == 0 || r.page >= table[n_table + r.wave]) &&
+                                r.page + r.n <= table[n_table + 1 + r.wave]);
+                    }
                     for (int32_t j = 0; j < r.n; ++j) {
                         assert(!covered[r.page + j]);
                         covered[r.page + j] = 1;
@@ -321,14 +359,14 @@ struct cache {
                         assert(e == (r.pool ? r.pos + j : -1 - (r.pos + j)));
                     }
                 }
-                for (uint32_t p = 0; p < n_kv/page && stream->split_pages() == 0; ++p) {
+                for (uint32_t p = 0; p < n_kv/page && stream->split_pages() == 0 && cells.size() > llama_kv_stream::decode_max_tokens; ++p) {
                     assert(covered[p] || !used(p));
                 }
             }
             if (stream->selects() && measures) {
                 store(fa->weights_ready, sel_tag);
             }
-            if (stream->synced()) {
+            if (stream->synced() && n_waves == 0) {
                 store(stream->consumed(il), n_tag);
             }
         }
@@ -386,6 +424,7 @@ struct cache {
         }
     }
 
+    uint32_t n_wave_next = 0; // the number the next wave has to have
     uint32_t n_tag = 0; // ubatches that streamed, as the stream counts them
 
     // write n tokens after the used cells; run = false: the graph fails and its cells are removed again
@@ -404,6 +443,7 @@ struct cache {
         n_used -= n;
         n_tag += stream->synced();
         if (!run) {
+            n_wave_next += n_layer*stream->n_waves();
             stream->cancel();
             return;
         }
@@ -628,10 +668,41 @@ static void test_budget(fake_device & device) {
     const size_t need      = 8*page_pool + 16*c.stream->ring_page_size();
     assert(ok(512, need));
     assert(!ok(512, need - 1));
+    {
+        // waves: the ring is all the budget holds beside the pool, whatever the context
+        setenv("LLAMA_KV_STREAM_WAVE", "2,4", 1);
+        cache w(device, 4, 24, 9);
+        unsetenv("LLAMA_KV_STREAM_WAVE");
+        assert(w.stream->has_waves() && w.stream->n_ring() == 8 && w.stream->ring_size() == 8*page_pool/4);
+        w.stream->check_budget(512, 8*page_pool + w.stream->ring_size());
+        bool thrown = false;
+        try {
+            w.stream->check_budget(512, 8*page_pool + w.stream->ring_size() - 1);
+        } catch (const std::exception &) {
+            thrown = true;
+        }
+        assert(thrown);
+    }
     printf("  budgets: ok\n");
 }
 
-// an argument runs one part: base, or the seed of a random run (1 to 6, 11 to 14 with page selection)
+// random runs with waves: from slots that hold more than a layer streams to many waves per layer
+static void test_waves(fake_device & device, uint32_t seed) {
+    static const char * shapes[] = { "1,2", "2,4", "3,2", "5,8", "24,2", "4,4" };
+    setenv("LLAMA_KV_STREAM_WAVE", shapes[seed % 6], 1);
+    if (seed % 2) {
+        setenv("LLAMA_KV_STREAM_SELECT", "4", 1);
+        setenv("LLAMA_KV_STREAM_SELECT_EVERY", "3", 1);
+    }
+    g_max_delay_us = seed % 3 == 0 ? 0 : 40;
+    printf("  waves %s%s:", shapes[seed % 6], seed % 2 ? ", page selection" : "");
+    test_random(device, seed, true, 400, true, seed % 4 < 2);
+    unsetenv("LLAMA_KV_STREAM_WAVE");
+    unsetenv("LLAMA_KV_STREAM_SELECT");
+    unsetenv("LLAMA_KV_STREAM_SELECT_EVERY");
+}
+
+// an argument runs one part: base, or the seed of a random run (1 to 6, 11 to 14 with page selection, 21 to 32 with waves)
 int main(int argc, char ** argv) {
     const uint32_t only = argc > 1 ? atoi(argv[1]) : 0;
     setenv("LLAMA_KV_STREAM_TIMEOUT", "10", 1);
@@ -643,6 +714,12 @@ int main(int argc, char ** argv) {
         test_split(device);
         test_select(device);
         test_idle(device);
+        // and the same with waves
+        setenv("LLAMA_KV_STREAM_WAVE", "3,2", 1);
+        test_split(device);
+        test_select(device);
+        test_idle(device);
+        unsetenv("LLAMA_KV_STREAM_WAVE");
     }
     if (argc > 1 && only == 0) {
         printf("all ok\n");
@@ -654,10 +731,13 @@ int main(int argc, char ** argv) {
             test_random(device, seed, paged, 400, true, seed % 2 == 0);
         }
     }
+    for (uint32_t seed = only ? std::max(only, 21u) : 21; seed <= (only ? only : 32u); ++seed) {
+        test_waves(device, seed);
+    }
     // the same with page selection
     setenv("LLAMA_KV_STREAM_SELECT", "4", 1);
     setenv("LLAMA_KV_STREAM_SELECT_EVERY", "3", 1);
-    for (uint32_t seed = only ? std::max(only, 11u) : 11; seed <= (only ? only : 14u); ++seed) {
+    for (uint32_t seed = only ? std::max(only, 11u) : 11; seed <= (only ? std::min(only, 14u) : 14u); ++seed) {
         g_max_delay_us = seed % 2 ? 40 : 0;
         for (bool paged : { true, false }) {
             test_random(device, seed, paged, 400, true, seed % 2 == 0);

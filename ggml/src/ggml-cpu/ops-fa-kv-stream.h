@@ -686,7 +686,8 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
 }
 
 // Paged K/V and cross-queue sync (ggml_flash_attn_ext_set_kv_stream, PAGES and SYNC): wait for the producer,
-// gather the logical rows into the end of the work buffer, run the contiguous path on them, then release.
+// gather the logical rows into the end of the work buffer, run the contiguous path on them, then release. With waves the
+// rows are gathered range by range, and each slot of the ring is released as soon as its range is copied.
 static void ggml_compute_forward_flash_attn_ext_paged(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -695,8 +696,11 @@ static void ggml_compute_forward_flash_attn_ext_paged(
     const bool     paged = ggml_flash_attn_ext_is_paged(dst);
     const bool     sync  = ggml_flash_attn_ext_get_ready(dst) != nullptr;
 
+    const int32_t   n_waves = ggml_flash_attn_ext_n_waves(dst);
+    const int32_t * waves   = ggml_flash_attn_ext_get_waves(dst);
+
     const uint32_t t = sync ? (uint32_t) ggml_flash_attn_ext_get_tag(dst)[0] : 0;
-    if (sync && params->ith == 0) {
+    if (sync && !waves && params->ith == 0) {
         const volatile uint32_t * ready = ggml_flash_attn_ext_get_ready(dst);
         while (*ready < t) {
         }
@@ -746,16 +750,36 @@ static void ggml_compute_forward_flash_attn_ext_paged(
         if (sync) {
             ggml_barrier(params->threadpool);
         }
-        const int64_t n_rows_k = n_kv*k->ne[2];
-        const int64_t n_rows   = n_rows_k + n_kv*v->ne[2];
-        for (int64_t r = params->ith; r < n_rows; r += params->nth) {
-            if (r < n_rows_k) {
-                gather(k, ring_k, kg, row_k, r);
-            } else {
-                gather(v, ring_v, vg, row_v, r - n_rows_k);
+        for (int32_t w = 0; w < MAX(1, n_waves); ++w) {
+            const int64_t i0 = w > 0 ? waves[w]*page_size : 0;
+            const int64_t i1 = waves ? waves[1 + w]*page_size : n_kv;
+            GGML_ASSERT(i1 <= n_kv);
+            if (i0 >= i1) {
+                continue;
+            }
+            const uint32_t number = waves ? (uint32_t) waves[0] + w : 0;
+            const uint32_t slot   = waves ? number % (uint32_t) ggml_flash_attn_ext_kvs(dst)->wave_slots : 0;
+            if (sync && waves) {
+                if (params->ith == 0) {
+                    const volatile uint32_t * ready = ggml_flash_attn_ext_get_ready(dst) + slot;
+                    while ((int32_t) (*ready - (number + 1)) < 0) {
+                    }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                }
+                ggml_barrier(params->threadpool);
+            }
+            for (int64_t i = i0 + params->ith; i < i1; i += params->nth) {
+                for (int64_t h = 0; h < k->ne[2]; ++h) {
+                    gather(k, ring_k, kg, row_k, h*n_kv + i);
+                    gather(v, ring_v, vg, row_v, h*n_kv + i);
+                }
+            }
+            ggml_barrier(params->threadpool);
+            if (sync && waves && params->ith == 0) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile uint32_t *) (ggml_flash_attn_ext_get_consumed(dst) + slot) = number + 1;
             }
         }
-        ggml_barrier(params->threadpool);
 
         d.src[1] = &kg;
         d.src[2] = &vg;
@@ -765,7 +789,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
 
     ggml_compute_forward_flash_attn_ext_prec(params, &d);
 
-    if (sync) {
+    if (sync && !waves) {
         ggml_barrier(params->threadpool);
         if (params->ith == 0) {
             std::atomic_thread_fence(std::memory_order_release);

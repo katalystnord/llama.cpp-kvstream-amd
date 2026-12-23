@@ -58,6 +58,17 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
         throw std::runtime_error("failed to allocate the KV stream host store");
     }
 
+    if (const char * wave = getenv("LLAMA_KV_STREAM_WAVE")) {
+        int pages = 0, n = wave_slots;
+        sscanf(wave, "%d,%d", &pages, &n);
+        wave_pages = std::max(0, pages);
+        // a power of two, so that the slots stay in order when the wave numbers wrap
+        wave_slots = 2;
+        while ((int) wave_slots*2 <= std::min(n, n_events/2)) {
+            wave_slots *= 2;
+        }
+    }
+
     // two device slots, each the size of a layer until set_backend knows whether prefill reads the pages in place
     alloc_slots((int64_t) n_pages*page_size, no_alloc);
 
@@ -74,7 +85,8 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
         }
         if (!no_alloc) {
             ce    = ce_iface->init(dev, n_events);
-            flags = (uint32_t *) ce_iface->alloc_shared(ce, 2*layers.size()*sizeof(uint32_t));
+            flags = (uint32_t *) ce_iface->alloc_shared(ce, 2*(layers.size() + wave_slots)*sizeof(uint32_t));
+            wave_flags = flags + 2*layers.size();
         }
     }
 
@@ -111,6 +123,7 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
     }
     split_desc.resize(layers.size());
     fa_desc.resize(layers.size());
+    wave_runs.resize(layers.size()); // graphs keep their addresses
     if (debug_rotate && n_slots < n_pages) {
         LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_DEBUG=rotate needs a pool that holds the context, ignored\n", __func__);
         debug_rotate = false;
@@ -190,13 +203,17 @@ void llama_kv_stream::alloc_slots(int64_t rows, bool no_alloc) {
     const size_t size_k = ggml_row_size(layers[0].k->type, layers[0].k->ne[0])*rows;
     const size_t size_v = ggml_row_size(layers[0].v->type, layers[0].v->ne[0])*rows;
     ring_v_offs = (int64_t) GGML_PAD(size_k, align);
-    for (int s = 0; s < 2; ++s) {
+    const int n = has_waves() ? 1 : 2; // one ring, or a slot for every other layer
+    for (int s = 0; s < n; ++s) {
         slots[s].raw = ggml_new_tensor_1d(slots_ctx.get(), GGML_TYPE_I8, ring_v_offs + (int64_t) size_v);
         slots[s].k   = ggml_new_tensor_2d(slots_ctx.get(), layers[0].k->type, layers[0].k->ne[0], rows);
         slots[s].v   = ggml_new_tensor_2d(slots_ctx.get(), layers[0].v->type, layers[0].v->ne[0], rows);
         ggml_format_name(slots[s].raw, "kv_stream_slot%d", s);
         ggml_format_name(slots[s].k,   "kv_stream_slot_k%d", s);
         ggml_format_name(slots[s].v,   "kv_stream_slot_v%d", s);
+    }
+    if (n == 1) {
+        slots[1] = slots[0];
     }
 
     if (no_alloc) {
@@ -207,10 +224,10 @@ void llama_kv_stream::alloc_slots(int64_t rows, bool no_alloc) {
         }
     } else {
         const size_t size_raw = GGML_PAD(ggml_nbytes(slots[0].raw), align);
-        slots_buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, 2*size_raw));
+        slots_buf.reset(ggml_backend_buft_alloc_buffer(buft_dev, n*size_raw));
         if (slots_buf) {
             char * base = (char *) ggml_backend_buffer_get_base(slots_buf.get());
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < n; ++s) {
                 char * p = base + s*size_raw;
                 if (ggml_backend_tensor_alloc(slots_buf.get(), slots[s].raw, p) != GGML_STATUS_SUCCESS ||
                     ggml_backend_tensor_alloc(slots_buf.get(), slots[s].k,   p) != GGML_STATUS_SUCCESS ||
@@ -235,7 +252,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_stream::memory_breakdown()
     if (slots_buf && slots[0].raw) {
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(slots_buf.get());
         const size_t size = ggml_backend_buffer_get_size(slots_buf.get());
-        ret[buft] += size > 0 ? size : 2*GGML_PAD(ggml_nbytes(slots[0].raw), ggml_backend_buft_get_alignment(buft));
+        ret[buft] += size > 0 ? size : n_alloc_slots()*GGML_PAD(ggml_nbytes(slots[0].raw), ggml_backend_buft_get_alignment(buft));
     }
     return ret;
 }
@@ -382,9 +399,13 @@ void llama_kv_stream::set_backend(ggml_backend_t backend, int64_t n_head) {
     // With no_alloc (memory fitting) the slots are only resized, so memory_breakdown counts what a real context takes.
     if (prefill_paged && !debug_rotate) {
         const bool     no_alloc = ggml_backend_buffer_get_size(slots_buf.get()) == 0;
-        const uint32_t n_ring   = std::max<uint32_t>(1, n_pages > n_slots ? n_pages - n_slots : 1);
+        const uint32_t n_ring   = has_waves() ? wave_pages*wave_slots :
+            std::max<uint32_t>(1, n_pages > n_slots ? n_pages - n_slots : 1);
         alloc_slots((int64_t) n_ring*page_size, no_alloc);
-        if (!no_alloc) {
+        if (!no_alloc && has_waves()) {
+            LLAMA_LOG_INFO("%s: one ring of %u slots of %u streamed pages, %8.2f MiB\n", __func__, wave_slots, wave_pages,
+                    ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0);
+        } else if (!no_alloc) {
             LLAMA_LOG_INFO("%s: slots hold %u streamed pages, %8.2f MiB\n", __func__, n_ring,
                     ggml_backend_buffer_get_size(slots_buf.get())/1024.0/1024.0);
         }
@@ -616,6 +637,9 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         }
     }
 
+    // a wave's pages are copied together: no run goes on into the next wave
+    const auto starts_wave = [&](uint32_t i) { return has_waves() && i % wave_pages == 0; };
+
     std::vector<run> copies;
     for (uint32_t p = 0; p < n_att; ++p) {
         if (page_slot[p] >= 0 || page_idle[p]) {
@@ -632,7 +656,8 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         }
         page_ring[p] = n_streamed++;
         const uint32_t dst = decode ? page_ring[p] : p;
-        if (!copies.empty() && copies.back().page + copies.back().n == p && copies.back().slot + copies.back().n == dst) {
+        if (!copies.empty() && copies.back().page + copies.back().n == p && copies.back().slot + copies.back().n == dst &&
+            !starts_wave(dst)) {
             copies.back().n++;
         } else {
             copies.push_back({ p, dst, 1 });
@@ -645,7 +670,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     }
 
     // packed, the streamed pages must fit the slots (sized in set_backend)
-    GGML_ASSERT(!decode || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
+    GGML_ASSERT(!decode || has_waves() || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
 
     run_list.clear();
     for (uint32_t p = 0; p < n_att && !sel_partial; ++p) { // the runs are for prefill
@@ -655,13 +680,28 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         const int32_t pool = page_slot[p] >= 0;
         const int32_t pos  = pool ? page_slot[p] : page_ring[p];
         if (!run_list.empty() && run_list.back().pool == pool && run_list.back().pos + run_list.back().n == pos &&
-            run_list.back().page + run_list.back().n == (int32_t) p) {
+            run_list.back().page + run_list.back().n == (int32_t) p && (pool || !starts_wave(pos))) {
             run_list.back().n++;
         } else {
-            run_list.push_back({ (int32_t) p, pos, 1, pool });
+            run_list.push_back({ (int32_t) p, pos, 1, pool, !pool && has_waves() ? pos/(int32_t) wave_pages : 0 });
         }
     }
     runs_desc = { (int32_t) run_list.size(), run_list.data() };
+
+    if (n_waves() > 0) {
+        wave_first = wave_next;
+        wave_next += (uint32_t) layers.size()*n_waves();
+    }
+    if (has_waves() && cells.size() > decode_max_tokens) {
+        // each layer finds its waves in other slots of the ring
+        wave_run_list.assign(layers.size(), run_list);
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            for (auto & r : wave_run_list[ikv]) {
+                r.pos = r.pool ? r.pos : (int32_t) ring_page(ikv, r.pos);
+            }
+            wave_runs[ikv] = { (int32_t) wave_run_list[ikv].size(), wave_run_list[ikv].data() };
+        }
+    }
 
     if (n_split > 0) {
         split_tag++;
@@ -687,7 +727,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         // after a full read, the next ubatch streams the pages it chooses
         const bool ahead = cells.size() <= decode_max_tokens && (!sel_active || sel_partial || sel_every == 1);
         jobs.push_back({ tag, sel_partial ? sel_copies : std::make_shared<const layer_runs>(1, std::move(copies)), wb_pending,
-            ahead, n_prepared });
+            ahead, n_prepared, n_waves(), wave_first });
         n_jobs++;
     }
     wb_pending = nullptr;
@@ -796,7 +836,7 @@ void llama_kv_stream::sel_choose(uint32_t n_att) {
         auto & runs = (*res)[ikv];
         for (uint32_t i = 0; i < sel_pages; ++i) {
             sel_ring[ikv*n_pages + best[i]] = i;
-            if (!runs.empty() && runs.back().page + runs.back().n == best[i]) {
+            if (!runs.empty() && runs.back().page + runs.back().n == best[i] && !(has_waves() && i % wave_pages == 0)) {
                 runs.back().n++;
             } else {
                 runs.push_back({ best[i], i, 1 });
@@ -832,6 +872,10 @@ void llama_kv_stream::log_state() const {
         LLAMA_LOG_ERROR("%s:   layer %2zu: ready %u consumed %u\n", __func__, ikv,
                 flag_load(ready(ikv)), flag_load(consumed(ikv)));
     }
+    for (uint32_t s = 0; has_waves() && s < wave_slots; ++s) {
+        LLAMA_LOG_ERROR("%s:   ring slot %u: ready %u consumed %u (waves %u to %u in this ubatch)\n", __func__, s,
+                flag_load(wave_flags + s), flag_load(wave_flags + wave_slots + s), wave_first, wave_next);
+    }
 }
 
 void llama_kv_stream::copier_main() {
@@ -842,11 +886,21 @@ void llama_kv_stream::copier_main() {
 
     prefetch pf;
 
-    // queue the copies of layer ikv into its slot once the slot's previous reader released it; false if stopping
-    auto queue_layer = [&](int32_t ikv, uint32_t t, const std::vector<run> & copies, bool is_prefetch) {
-        const int s = ikv % 2;
-
-        if (reader[s].ikv >= 0) {
+    // The copies are queued in units: a layer, or with waves a wave of a layer. Unit u of a job that starts with tag t (or
+    // wave number t) goes into the next slot once the slot's previous reader released it; false if stopping
+    auto queue_unit = [&](uint32_t u, uint32_t t, uint32_t n_waves, const layer_runs & all, bool is_prefetch) {
+        const bool     waves = n_waves > 0;
+        const int32_t  ikv   = waves ? u/n_waves : u;
+        const uint32_t wave  = waves ? u % n_waves : 0;
+        const uint32_t ws    = waves ? (t + u) % wave_slots : 0;
+        const int      s     = waves ? 0 : ikv % 2;
+        if (waves) {
+            t += u + 1; // what the flags of the slot get
+            if (!wait_for([&]() { return (int32_t) (flag_load(wave_flags + wave_slots + ws) - (t - wave_slots)) >= 0; },
+                          "the attention to release a slot of the ring", ikv, t)) {
+                return false;
+            }
+        } else if (reader[s].ikv >= 0) {
             const span r = reader[s];
             if (!wait_for([&]() { return flag_load(consumed(r.ikv)) >= r.tag; },
                           "the attention to release a slot", r.ikv, r.tag)) {
@@ -858,15 +912,19 @@ void llama_kv_stream::copier_main() {
             return false;
         }
 
-        for (const auto & r : copies) {
+        for (const auto & r : runs_of(all, ikv)) {
+            if (waves && r.slot/wave_pages != wave) {
+                continue;
+            }
+            const size_t dst_page = waves ? ws*wave_pages + r.slot % wave_pages : r.slot;
             for (bool is_v : { false, true }) {
                 ggml_tensor * dst = is_v ? slots[s].v : slots[s].k;
                 const size_t bytes = (size_t) page_size*row_size(ikv, is_v);
-                ce_iface->copy_to_device(ce, (char *) dst->data + r.slot*bytes, host(ikv, is_v, r.page), r.n*bytes);
+                ce_iface->copy_to_device(ce, (char *) dst->data + dst_page*bytes, host(ikv, is_v, r.page), r.n*bytes);
             }
         }
         ce_iface->record(ce, g % n_events);
-        spans[g % n_events] = { ikv, t, is_prefetch };
+        spans[g % n_events] = { ikv, t, is_prefetch, waves ? wave_flags + ws : flags + ikv };
         {
             // under the lock, so that a publisher about to sleep cannot miss it
             std::lock_guard<std::mutex> lock(mtx);
@@ -874,17 +932,22 @@ void llama_kv_stream::copier_main() {
         }
         cv.notify_all();
         // a prefetched slot has no reader until the next job claims it
-        if (!is_prefetch) {
+        if (!is_prefetch && !waves) {
             reader[s] = { ikv, t };
         }
         return true;
     };
 
-    const int32_t n_layer = (int32_t) layers.size();
+    const uint32_t n_layer = layers.size();
+
+    // units of a job with that many waves per layer, and how many of them are prefetched
+    auto n_units = [&](uint32_t n_waves) { return n_layer*std::max(1u, n_waves); };
+    auto n_ahead = [&](uint32_t n_waves) { return std::min(n_units(n_waves), n_waves > 0 ? wave_slots : (uint32_t) n_prefetch); };
 
     // of the prefetched layers
-    auto same_copies = [&](const layer_runs & la, const layer_runs & lb) {
-        for (int32_t ikv = 0; ikv < std::min(n_prefetch, n_layer); ++ikv) {
+    auto same_copies = [&](const layer_runs & la, const layer_runs & lb, uint32_t n_waves) {
+        const uint32_t n_per_layer = std::max(1u, n_waves);
+        for (uint32_t ikv = 0; ikv < (n_ahead(n_waves) + n_per_layer - 1)/n_per_layer; ++ikv) {
             const auto & a = runs_of(la, ikv);
             const auto & b = runs_of(lb, ikv);
             if (a.size() != b.size() || !std::equal(a.begin(), a.end(), b.begin(), [](const run & x, const run & y) {
@@ -916,23 +979,28 @@ void llama_kv_stream::copier_main() {
         // the prefetched layers hold this job's pages if it is the ubatch right after the prefetch's job and streams the
         // same copies: publish them once they landed. A ubatch in between that streamed nothing does not advance the tag,
         // and may have evicted pages that the prefetch copied before their write-back.
-        int32_t first = 0;
+        uint32_t first = 0;
+        const uint32_t t0 = j.n_waves > 0 ? j.first : j.tag;
         if (pf.valid && pf.ubatch == j.ubatch && pf.epoch == epoch.load(std::memory_order_acquire) &&
-            same_copies(*pf.copies, *j.copies)) {
+            pf.n_waves == j.n_waves && same_copies(*pf.copies, *j.copies, j.n_waves)) {
             if (!wait_for([&]() { return n_published.load(std::memory_order_acquire) >= pf.g_end; },
                           "the prefetched copies to land", 0, j.tag)) {
                 return;
             }
-            first = std::min(n_prefetch, n_layer);
-            for (int32_t ikv = 0; ikv < first; ++ikv) {
-                flag_store(flags + ikv, j.tag);
-                reader[ikv % 2] = { ikv, j.tag };
+            first = n_ahead(j.n_waves);
+            for (uint32_t u = 0; u < first; ++u) {
+                if (j.n_waves > 0) {
+                    flag_store(wave_flags + (t0 + u) % wave_slots, t0 + u + 1);
+                } else {
+                    flag_store(flags + u, j.tag);
+                    reader[u % 2] = { (int32_t) u, j.tag };
+                }
             }
         }
         pf.valid = false;
 
-        for (int32_t ikv = first; ikv < n_layer; ++ikv) {
-            if (!queue_layer(ikv, j.tag, runs_of(*j.copies, ikv), false)) {
+        for (uint32_t u = first; u < n_units(j.n_waves); ++u) {
+            if (!queue_unit(u, t0, j.n_waves, *j.copies, false)) {
                 return;
             }
         }
@@ -945,8 +1013,9 @@ void llama_kv_stream::copier_main() {
         }
         if (idle) {
             pf.epoch = epoch.load(std::memory_order_acquire);
-            for (int32_t ikv = 0; ikv < std::min(n_prefetch, n_layer); ++ikv) {
-                if (!queue_layer(ikv, j.tag + 1, runs_of(*j.copies, ikv), true)) {
+            const uint32_t t1 = j.n_waves > 0 ? j.first + n_units(j.n_waves) : j.tag + 1;
+            for (uint32_t u = 0; u < n_ahead(j.n_waves); ++u) {
+                if (!queue_unit(u, t1, j.n_waves, *j.copies, true)) {
                     return;
                 }
             }
@@ -954,6 +1023,7 @@ void llama_kv_stream::copier_main() {
             pf.ubatch = j.ubatch + 1;
             pf.g_end  = g;
             pf.copies = std::move(j.copies);
+            pf.n_waves = j.n_waves;
         }
 
         n_jobs_done.fetch_add(1, std::memory_order_release);
@@ -982,7 +1052,7 @@ void llama_kv_stream::publisher_main() {
         }
 
         if (!sp.prefetch) {
-            flag_store(flags + sp.ikv, sp.tag);
+            flag_store(sp.flag, sp.tag);
         }
         n_published.store(++g, std::memory_order_release);
     }
@@ -1207,6 +1277,9 @@ void llama_kv_stream::cancel() {
         for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
             flag_store(consumed(ikv), tag);
         }
+        for (uint32_t s = 0; s < wave_slots; ++s) {
+            flag_store(wave_flags + wave_slots + s, wave_next); // every wave handed out so far
+        }
     }
     if (splitter.joinable()) {
         const size_t n_layer = layers.size();
@@ -1235,7 +1308,7 @@ void llama_kv_stream::check_budget(uint32_t n_ubatch, size_t size_decode) const 
         page_pool += page_size*(row_size(ikv, false) + row_size(ikv, true));
     }
     const uint32_t n_dec = std::min(n_pages, 8u);
-    const size_t   need  = n_dec*page_pool + std::max(n_pages - n_dec, 1u)*ring_page_size();
+    const size_t   need  = n_dec*page_pool + (has_waves() ? ring_size() : std::max(n_pages - n_dec, 1u)*ring_page_size());
     if (size_decode < need) {
         throw std::runtime_error(format("KV streaming: the decode budget (%zu MiB) is too small for a context of %u "
                 "tokens, at least %zu MiB are needed", size_decode/(1024*1024), kv_size, need/(1024*1024) + 1));
@@ -1264,7 +1337,8 @@ void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
 
     // the CPU's pages come first and are not in the table
     const int64_t n_table = (int64_t) n_kv/page_size - n_split;
-    GGML_ASSERT(n_table <= nc);
+    const int64_t n_wave  = n_waves();
+    GGML_ASSERT(n_table + (n_wave > 0 ? 1 + n_wave : 0) <= nc);
     int32_t * table = data + nc;
     for (int64_t i = 0; i < nc; ++i) {
         if (i >= n_table) {
@@ -1286,6 +1360,28 @@ void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
             }
         }
     }
+
+    // waves: ring pages of the layer's slots, and after the table the layer's first wave and where each one ends: at the
+    // first page of the next one, so that the resident pages in between go along
+    for (int64_t l = 0; n_wave > 0 && l < (int64_t) layers.size(); ++l) {
+        int32_t * t = table + l*nc;
+        int32_t * w = t + n_table;
+        w[0] = (int32_t) wave_of(l);
+        int64_t cur = 0;
+        for (int64_t p = 0; p < n_table; ++p) {
+            if (t[p] >= 0 || t[p] == GGML_FA_PAGE_SKIP) {
+                continue;
+            }
+            const uint32_t i = -1 - t[p];
+            if (i/wave_pages > cur) {
+                w[1 + cur++] = (int32_t) p;
+                GGML_ASSERT(cur == i/wave_pages && cur < n_wave);
+            }
+            t[p] = -1 - (int32_t) ring_page(l, i);
+        }
+        GGML_ASSERT(cur == n_wave - 1);
+        w[1 + cur] = (int32_t) n_table;
+    }
 }
 
 const ggml_fa_kv_stream * llama_kv_stream::fa_kv_stream(int32_t ikv) const {
@@ -1293,6 +1389,13 @@ const ggml_fa_kv_stream * llama_kv_stream::fa_kv_stream(int32_t ikv) const {
     d.ready    = ready(ikv);
     d.consumed = consumed(ikv);
     d.runs     = page_runs();
+    if (has_waves()) {
+        d.ready      = wave_flags;
+        d.consumed   = wave_flags + wave_slots;
+        d.n_waves    = n_waves();
+        d.wave_slots = wave_slots;
+        d.runs       = &wave_runs[ikv];
+    }
     d.split    = split(ikv);
     if (sel_shared) {
         d.weights       = sel_shared + (size_t) ikv*n_pages;
@@ -1361,6 +1464,8 @@ void llama_kv_stream::set_pool(uint32_t n_slots, uint32_t n_ring) {
     // the slots hold the pages that stream, packed (see set_backend), or a whole layer for gathers
     if (!ring_packed()) {
         n_ring = n_pages;
+    } else if (has_waves()) {
+        n_ring = wave_pages*wave_slots;
     } else if (n_ring == 0) {
         n_ring = std::max<uint32_t>(1, n_pages > n_slots ? n_pages - n_slots : 1);
     }

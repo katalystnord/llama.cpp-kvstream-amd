@@ -71,19 +71,34 @@ static constexpr uint64_t PD_SYNC_TIMEOUT = 60ull * 100000000ull; // 60 s of wal
 // landed; the combine kernel publishes *consumed = tag once every block has read it. Flags are monotonic and compared
 // with >=, so a producer running ahead never aliases a later step's value onto an earlier one. The tag is a graph input
 // in device memory, so one captured graph serves every step. Disabled when `ready` is null.
+//
+// With waves (GGML_FA_KV_STREAM_WAVES) one kernel attends one range of pages: waves[0] is the number of the op's first
+// wave, waves[1 + i] the page where range i ends, `wave` the range of this kernel. Its number names the slot of the ring
+// it reads and, plus one, the value its flags wait for and get. All of it is graph input too.
 struct pd_sync {
     const int32_t *  tag      = nullptr;
     const uint32_t * ready    = nullptr;
     uint32_t *       consumed = nullptr;
+    const int32_t *  waves    = nullptr;
+    int              slots    = 0;
+    int              wave     = 0;
+
+    __device__ __forceinline__ int page0() const { return wave > 0 ? waves[wave] : 0; }
+    __device__ __forceinline__ int page1() const { return waves[1 + wave]; }
+
+    __device__ __forceinline__ uint32_t value() const { return waves ? (uint32_t) waves[0] + wave + 1 : (uint32_t) *tag; }
+    __device__ __forceinline__ uint32_t slot()  const { return waves ? ((uint32_t) waves[0] + wave) % slots : 0; }
 
     __host__ __device__ __forceinline__ bool enabled() const { return ready != nullptr; }
 
     // Bounded: a producer that never publishes is a bug, so trap (the process fails with a GPU exception) instead of
     // blocking the queue forever. wall_clock64() counts at 100 MHz on RDNA.
     __device__ __forceinline__ void wait() const {
-        const uint32_t t = (uint32_t) *tag;
+        const uint32_t t = value();
+        const uint32_t * flag = ready + slot();
         const uint64_t t0 = wall_clock64();
-        while (__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < t) {
+        // (wave numbers wrap after some weeks of streaming)
+        while ((int32_t) (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - t) < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > PD_SYNC_TIMEOUT) {
                 __builtin_trap();
@@ -92,7 +107,10 @@ struct pd_sync {
     }
 
     __device__ __forceinline__ void release() const {
-        __hip_atomic_store(consumed, (uint32_t) *tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (waves && page0() >= page1()) {
+            return; // an empty range has no slot
+        }
+        __hip_atomic_store(consumed + slot(), value(), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 };
 
@@ -164,8 +182,16 @@ static __global__ void pd_partial(
     const int warp = tid / 32;
     const int head = blockIdx.y;                // KV head
     const int split = blockIdx.x;
-    const int c0 = split * chunks_per_split;
-    const int c1 = min(n_chunks, c0 + chunks_per_split);
+    int cps = chunks_per_split;
+    int cb = 0, ce = n_chunks;
+    // a wave: the chunks of its pages, over the same splits
+    if (PAGED && sync.waves) {
+        cb  = sync.page0() * (PD_PAGE / PD_CHUNK);
+        ce  = min(n_chunks, sync.page1() * (PD_PAGE / PD_CHUNK));
+        cps = (ce - cb + (int) gridDim.x - 1) / (int) gridDim.x;
+    }
+    const int c0 = cb + split * cps;
+    const int c1 = min(ce, c0 + cps);
     // the first chunk from c on that this block attends (c1: none)
     auto attended = [&](int c) {
         if constexpr (SEL) {
@@ -476,6 +502,23 @@ static __global__ void pd_partial(
 
     // Partial results for valid rows: unnormalized O plus (max, sum) per row.
     const int64_t base = (((int64_t) split * gridDim.y + head) * gridDim.z + blockIdx.z) * R;
+
+    // After the first wave they are merged into those of the waves before: here and not at the start of the block, so that
+    // the chunk loop keeps its registers (the variants are at the limit for 6 waves per SIMD).
+    const bool merge = PAGED && sync.waves && sync.wave > 0;
+    if (merge) {
+        if (sm_sub == 0) {
+            const float2 ml = sm_row < n_rows ? ML_part[base + sm_row] : make_float2(-INFINITY, 0.0f);
+            const float m = fmaxf(ml.x, m_run);
+            const float a0 = ml.x  == -INFINITY ? 0.0f : __expf(ml.x  - m);
+            const float a1 = m_run == -INFINITY ? 0.0f : __expf(m_run - m);
+            l_run = a0 * ml.y + a1 * l_run;
+            m_run = m;
+            Ss[sm_row]     = a0;
+            Ss[R + sm_row] = a1;
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
 #pragma unroll
@@ -485,7 +528,8 @@ static __global__ void pd_partial(
             for (int l = 0; l < 8; ++l) {
                 const int r = mt * 16 + 8 * (lane / 16) + l;
                 if (r < n_rows) {
-                    O_part[(base + r) * PD_D + dim] = O[mt][dt][l];
+                    float * o = O_part + (base + r) * PD_D + dim;
+                    *o = merge ? Ss[r] * *o + Ss[R + r] * O[mt][dt][l] : O[mt][dt][l];
                 }
             }
         }

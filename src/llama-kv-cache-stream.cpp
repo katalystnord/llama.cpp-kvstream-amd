@@ -88,7 +88,9 @@ ggml_tensor * llama_kv_cache::build_input_kv_pages(ggml_context * ctx, uint32_t 
 
     // the step tags in row 0, then one page table per layer, without the pages the CPU attends (split attention); see
     // llama_kv_stream::set_input
-    const int64_t n_pages = (int64_t) n_kv/llama_kv_stream::page_size - stream->split_pages();
+    // (and with waves the ranges of the waves after each table)
+    const int64_t n_pages = (int64_t) n_kv/llama_kv_stream::page_size - stream->split_pages() +
+        (stream->n_waves() > 0 ? 1 + stream->n_waves() : 0);
     ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_pages, 3), 1 + layers.size());
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kv_stream");
@@ -125,7 +127,12 @@ bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_
 
     uint32_t n_slots = std::min(n_pages, llama_kv_stream::slots_for(resident_size, bytes_per_cell));
     uint32_t n_ring  = 0; // the default: every page that is not resident
-    if (decode && stream->ring_packed()) {
+    if (decode && stream->has_waves()) {
+        // the budget holds the pool and the ring, whose size does not depend on what streams
+        const size_t page_pool = bytes_per_cell*llama_kv_stream::page_size;
+        n_slots = resident_size > stream->ring_size() ?
+            (uint32_t) std::min<size_t>(n_pages, (resident_size - stream->ring_size())/page_pool) : 0;
+    } else if (decode && stream->ring_packed()) {
         // the budget holds the pool and the slots; the slots hold what streams for n_need attended pages: P pool pages
         // and n_need - P ring pages take P*page_pool + (n_need - P)*page_ring bytes
         const uint32_t n_need    = std::min(n_pages, kv_stream_pages_next(n_tokens) + kv_stream_headroom_pages);
@@ -142,7 +149,7 @@ bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_
             n_slots = 0;
         }
     }
-    if (n_slots == stream->n_pool() && (n_ring == 0 ? stream->n_ring() + n_slots >= n_pages : stream->n_ring() == n_ring)) {
+    if (n_slots == stream->n_pool() && (stream->has_waves() || (n_ring == 0 ? stream->n_ring() + n_slots >= n_pages : stream->n_ring() == n_ring))) {
         return true;
     }
     if (n_slots < std::min(n_pages, 8u)) {
@@ -231,7 +238,7 @@ bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_
 }
 
 bool llama_kv_cache::kv_stream_needs_resize(uint32_t n_tokens) const {
-    if (!stream || !stream->ring_packed()) {
+    if (!stream || !stream->ring_packed() || stream->has_waves()) {
         return false;
     }
     // at most every attended page that is not resident streams
@@ -322,6 +329,9 @@ llama_kv_stream_attn llama_kv_cache::get_kv_stream_attn(ggml_context * ctx, ggml
             GGML_ASSERT(sk->nb[1] == layers[ikv].k->nb[1] && sv->nb[1] == layers[ikv].v->nb[1]);
             res.ring        = stream->slot_raw(ikv);
             res.ring_v_offs = stream->slot_v_offs();
+            if (stream->n_waves() > 0) {
+                res.flags |= GGML_FA_KV_STREAM_WAVES;
+            }
         }
         return res;
     }

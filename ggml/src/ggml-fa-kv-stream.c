@@ -35,6 +35,13 @@ void ggml_flash_attn_ext_set_kv_stream(
         GGML_ASSERT((flags & GGML_FA_KV_STREAM_PAGES) && !(flags & (GGML_FA_KV_STREAM_RUNS | GGML_FA_KV_STREAM_SPLIT)));
         GGML_ASSERT(kv->weights && kv->weights_ready && input->ne[0] >= 3);
     }
+    int32_t n_waves = 0;
+    if (flags & GGML_FA_KV_STREAM_WAVES) {
+        n_waves = kv->n_waves;
+        GGML_ASSERT((flags & GGML_FA_KV_STREAM_PAGES) && ring);
+        GGML_ASSERT(kv->wave_slots > 0 && (kv->wave_slots & (kv->wave_slots - 1)) == 0);
+        GGML_ASSERT(n_waves > 0 && n_waves <= UINT16_MAX && (int64_t) n_pages + 1 + n_waves <= input->ne[0]);
+    }
 
     if (flags & GGML_FA_KV_STREAM_PAGES) {
         GGML_ASSERT(table >= 1 && table < input->ne[1]);
@@ -62,7 +69,7 @@ void ggml_flash_attn_ext_set_kv_stream(
     }
 
     memcpy(a->op_params + GGML_FA_PARAM_KVS, &kv, sizeof(kv));
-    ggml_set_op_params_i32(a, GGML_FA_PARAM_KVS_FLAGS, (int32_t) flags);
+    ggml_set_op_params_i32(a, GGML_FA_PARAM_KVS_FLAGS, (int32_t) (flags | (uint32_t) n_waves << 16));
 
     a->src[GGML_FA_SRC_KVS] = input;
 }

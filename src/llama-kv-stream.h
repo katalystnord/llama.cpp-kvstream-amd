@@ -41,6 +41,13 @@
 // readers released them. They are published only when the next ubatch streams exactly the same copies (pages move
 // about once per page of tokens); otherwise they are copied again over the prefetched data.
 //
+// Waves (LLAMA_KV_STREAM_WAVE=pages[,slots], off by default): the two slots above each hold everything a layer streams, an
+// eighth of all streamed pages with 16 layers, and that memory is missing in the pool. With waves there is one small ring
+// of `slots` slots (a power of two, default 4) of `pages` pages for all layers. A layer's streamed pages are cut into waves of one slot
+// each, the attention takes one wave after the other (ggml_flash_attn_ext_set_kv_stream, WAVES), and the copier refills a
+// slot as soon as it is released. Waves are numbered through all layers and ubatches; wave w uses slot w % slots, and the
+// flags are per slot. Only when prefill reads the pages in place (gathers need a whole layer at once).
+//
 // Debug: LLAMA_KV_STREAM_DEBUG=rotate (when the pool holds the whole context) moves every resident page through host
 // memory into a rotated slot before every ubatch.
 //
@@ -175,7 +182,14 @@ public:
     uint32_t split_pages() const { return n_split; }
     ggml_fa_split * split(int32_t ikv) const { return &split_desc[ikv]; }
 
-    // device slot of layer ikv: [n_embd_gqa, kv_size]
+    // waves: does the stream use them, how many each layer of the current ubatch has (0: nothing streams, or no waves),
+    // and the ring they share
+    bool     has_waves()  const { return wave_pages > 0 && ring_packed(); }
+    uint32_t n_waves()    const { return has_waves() ? (n_streamed + wave_pages - 1)/wave_pages : 0; }
+    uint32_t ring_slots() const { return wave_slots; }
+    size_t   ring_size()  const { return (size_t) wave_pages*wave_slots*ring_page_size()/2; }
+
+    // device slot of layer ikv: [n_embd_gqa, kv_size]; with waves the ring, for every layer
     ggml_tensor * slot_k(int32_t ikv) const { return slots[ikv % 2].k; }
     ggml_tensor * slot_v(int32_t ikv) const { return slots[ikv % 2].v; }
 
@@ -229,6 +243,12 @@ public:
 
 private:
     void   alloc_slots(int64_t rows, bool no_alloc);
+    int    n_alloc_slots() const { return slots[1].raw == slots[0].raw ? 1 : 2; }
+    // the number of layer ikv's first wave in the current ubatch, and the ring page of its i-th streamed page
+    uint32_t wave_of  (int32_t ikv) const { return wave_first + ikv*n_waves(); }
+    uint32_t ring_page(int32_t ikv, uint32_t i) const {
+        return has_waves() ? (wave_of(ikv) + i/wave_pages) % wave_slots*wave_pages + i % wave_pages : i;
+    }
     size_t row_size(int32_t ikv, bool is_v) const;
     char * host(int32_t ikv, bool is_v, uint32_t page) const;
 
@@ -247,6 +267,8 @@ private:
         ggml_backend_event_t wb = nullptr; // write-backs the copies read, recorded on the compute stream
         bool ahead = false;                // the next ubatch probably streams the same: prefetch it
         uint64_t ubatch = 0;               // n_prepared when it was queued
+        uint32_t n_waves = 0;              // per layer, 0 without waves
+        uint32_t first   = 0;              // number of the first one
     };
 
     // copier: the layers copied ahead for the next job
@@ -256,8 +278,9 @@ private:
         uint64_t         epoch  = 0;
         uint64_t         g_end  = 0; // copy events up to the prefetched layers
         std::shared_ptr<const layer_runs> copies;
+        uint32_t         n_waves = 0;
     };
-    static constexpr int32_t n_prefetch = 2; // one layer per device slot
+    static constexpr int32_t n_prefetch = 2; // one layer per device slot (with waves, one wave per slot of the ring)
 
     void copier_main();
     void publisher_main();
@@ -316,7 +339,16 @@ private:
     // copy engine
     const ggml_backend_copy_engine_i * ce_iface = nullptr;
     ggml_backend_copy_engine_t         ce       = nullptr;
-    uint32_t *                         flags    = nullptr; // ready[n_layer], consumed[n_layer]
+    uint32_t *                         flags    = nullptr; // ready[n_layer], consumed[n_layer], then the waves' flags
+    uint32_t *                         wave_flags = nullptr; // ready[wave_slots], consumed[wave_slots]
+
+    // waves
+    uint32_t wave_pages = 0; // LLAMA_KV_STREAM_WAVE: pages per slot of the ring, 0: off
+    uint32_t wave_slots = 4;
+    uint32_t wave_next  = 0; // the next wave's number (wraps; compared by difference)
+    uint32_t wave_first = 0; // the first one of the current ubatch
+    std::vector<std::vector<ggml_fa_page_run>> wave_run_list; // [n_layer], prefill: run_list with the layer's ring pages
+    std::vector<ggml_fa_page_runs>             wave_runs;     // [n_layer]
 
     static constexpr int n_events = 64;
 
@@ -325,7 +357,8 @@ private:
     std::mutex              mtx;
     std::condition_variable cv;
     std::deque<job>         jobs;            // queued by prepare, taken by the copier
-    struct span { int32_t ikv; uint32_t tag; bool prefetch = false; }; // a prefetch is published by the copier
+    // a prefetch is published by the copier
+    struct span { int32_t ikv; uint32_t tag; bool prefetch = false; uint32_t * flag = nullptr; };
     span                    spans[n_events]; // by event: the layer copy it marks
     std::atomic<uint64_t>   n_enqueued{0};   // layer copies queued on the copy engine
     std::atomic<uint64_t>   n_published{0};  // layer copies published
