@@ -31,6 +31,10 @@ void ggml_flash_attn_ext_set_kv_stream(
     if (flags & GGML_FA_KV_STREAM_RUNS) {
         GGML_ASSERT(kv->runs);
     }
+    if (flags & GGML_FA_KV_STREAM_SELECT) {
+        GGML_ASSERT((flags & GGML_FA_KV_STREAM_PAGES) && !(flags & (GGML_FA_KV_STREAM_RUNS | GGML_FA_KV_STREAM_SPLIT)));
+        GGML_ASSERT(kv->weights && kv->weights_ready && input->ne[0] >= 3);
+    }
 
     if (flags & GGML_FA_KV_STREAM_PAGES) {
         GGML_ASSERT(table >= 1 && table < input->ne[1]);

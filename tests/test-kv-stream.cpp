@@ -216,17 +216,19 @@ struct cache {
     void graph(const std::vector<uint32_t> & cells, uint32_t n_kv) {
         const bool gather = cells.size() > llama_kv_stream::decode_max_tokens && !stream->paged_prefill();
 
-        const int64_t nc = std::max<int64_t>(n_kv/page - stream->split_pages(), 2);
+        const int64_t nc = std::max<int64_t>(n_kv/page - stream->split_pages(), 3);
         ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
         ggml_context_ptr ictx { ggml_init(params) };
         ggml_tensor * input = ggml_new_tensor_2d(ictx.get(), GGML_TYPE_I32, nc, 1 + n_layer);
         ggml_backend_buffer_ptr ibuf { ggml_backend_alloc_ctx_tensors_from_buft(ictx.get(), ggml_backend_cpu_buffer_type()) };
         const int32_t * table = nullptr;
-        uint32_t tag = 0, split_tag = 0;
+        uint32_t tag = 0, split_tag = 0, sel_tag = 0;
+        n_skipped = 0;
         if (!gather) {
             stream->set_input(input, n_kv);
             tag       = ((int32_t *) input->data)[0];
             split_tag = ((int32_t *) input->data)[1];
+            sel_tag   = ((int32_t *) input->data)[2];
         }
 
         for (uint32_t il = 0; il < n_layer; ++il) {
@@ -258,7 +260,20 @@ struct cache {
                 assert(gather || tag == n_tag);
             }
 
+            const ggml_fa_kv_stream * fa = stream->fa_kv_stream(il);
+            if (stream->selects()) {
+                check_selection(il, table, n_kv/page);
+            }
             for (uint32_t p = stream->split_pages(); p < n_kv/page; ++p) {
+                const bool skip = !gather && table[p - stream->split_pages()] == GGML_FA_PAGE_SKIP;
+                assert(!skip || stream->selects());
+                if (stream->selects()) {
+                    fa->weights[p] = skip ? -1.0f : weight(il, p);
+                }
+                if (skip) {
+                    n_skipped++;
+                    continue;
+                }
                 for (bool is_v : { false, true }) {
                     const ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
                     const ggml_tensor * s = is_v ? stream->slot_v(il) : stream->slot_k(il);
@@ -281,8 +296,43 @@ struct cache {
             if (stream->split_pages() > 0) {
                 wait([&]() { return load(split->out_ready) >= split_tag; });
             }
+            if (stream->selects() && measures) {
+                store(fa->weights_ready, sel_tag);
+            }
             if (stream->synced()) {
                 store(stream->consumed(il), n_tag);
+            }
+        }
+    }
+
+    // page selection
+    uint32_t w_seed    = 0;    // the attention's taste
+    bool     measures  = true; // false: the weights never arrive
+    uint32_t n_skipped = 0;    // table entries in the last graph
+    std::vector<float> seen = std::vector<float>(64*64, 0.0f); // [layer][page] weights of the last full read
+
+    uint32_t favorite  = UINT32_MAX; // the heaviest page
+
+    float weight(uint32_t il, uint32_t p) const { return p == favorite ? 2.0f : ((p*7919 + il*104729 + w_seed*15485863) % 10007)/10007.0f; }
+
+    // a skipping ubatch attends the pool, and of the other pages the ones that weighed most in the last full read
+    void check_selection(uint32_t il, const int32_t * table, uint32_t n) {
+        float worst_in = INFINITY, best_out = -INFINITY;
+        uint32_t n_in = 0, n_out = 0;
+        for (uint32_t p = 0; p < n; ++p) {
+            if (table[p] == GGML_FA_PAGE_SKIP) {
+                best_out = std::max(best_out, seen[il*64 + p]);
+                n_out++;
+            } else if (table[p] < 0) {
+                worst_in = std::min(worst_in, seen[il*64 + p]);
+                n_in++;
+            }
+        }
+        if (n_out > 0) {
+            assert(n_in == 4 && worst_in >= best_out);
+        } else {
+            for (uint32_t p = 0; p < n; ++p) {
+                seen[il*64 + p] = weight(il, p);
             }
         }
     }
@@ -291,6 +341,7 @@ struct cache {
 
     // write n tokens after the used cells; run = false: the graph fails and its cells are removed again
     void ubatch(uint32_t n, bool run, const std::function<bool(uint32_t)> & visible) {
+        assert(n_used + n <= n_pages*page);
         std::vector<uint32_t> cells(n);
         for (uint32_t i = 0; i < n; ++i) {
             cells[i] = n_used + i;
@@ -323,6 +374,7 @@ static void test_random(fake_device & device, uint32_t seed, bool paged, int n_s
         }
         const uint32_t room = c.n_pages*page - c.n_used;
         const uint32_t what = rng() % 100;
+        c.w_seed = rng() % 50;
         if (what < 60) {
             const uint32_t n = 1 + rng() % 6;
             if (n <= room) c.ubatch(n, true, all_visible);
@@ -396,6 +448,68 @@ static void test_split(fake_device & device) {
     printf("  split attention: ok\n");
 }
 
+// page selection: which ubatches skip pages, and which pages (check_selection)
+static void test_select(fake_device & device) {
+    g_paged_prefill = true;
+    setenv("LLAMA_KV_STREAM_SELECT", "4", 1);
+    setenv("LLAMA_KV_STREAM_SELECT_EVERY", "4", 1);
+    {
+        cache c(device, 5, 24, 9);
+        const auto step = [&](uint32_t n) {
+            c.w_seed++;
+            c.ubatch(n, true, all_visible);
+            return c.n_skipped > 0;
+        };
+        assert(!step(1) && !c.stream->selects()); // everything is resident
+        for (int i = 0; i < 10; ++i) {
+            assert(!step(512)); // prefill reads every page
+            assert(!c.stream->selects());
+        }
+        // 21 pages, 9 resident: a full read, then three ubatches of 4 streamed pages
+        const auto cycle = [&]() {
+            for (int i = 0; i < 4; ++i) {
+                assert(step(1 + i) == (i > 0));
+                assert(c.stream->selects());
+            }
+        };
+        cycle();
+        cycle();
+        assert(!step(1) && step(1));
+        c.ubatch(1, false, all_visible); // a graph that never ran
+        cycle();
+        assert(!step(1) && step(1));
+        assert(!step(9) && !c.stream->selects() && step(1)); // a long draft: every page, the choice stays
+        assert(!step(100)); // prefill
+        cycle();
+        assert(!step(1) && step(2));
+        c.n_used -= 2; // rejected drafts
+        assert(step(1));
+        c.n_used -= 2*page; // another text
+        cycle();
+        assert(!step(1) && step(1));
+        c.resize(8);
+        cycle();
+        c.measures = false; // the weights did not arrive: read every page again
+        assert(!step(1) && !step(1) && !step(1));
+        c.measures = true;
+        cycle();
+        // the pool's oldest page is the heaviest and leaves between two full reads: it has to stream from then on
+        for (int i = 0; i < 2; ++i) {
+            assert(!step(GGML_PAD(c.n_used + 12, page) - 2 - c.n_used)); // two cells before the end of a page
+            c.favorite = c.stream->runs(GGML_PAD(c.n_used, page)).front().page;
+            assert(!step(1) && step(1) && step(1) && step(1)); // the third starts a page (check_selection)
+            c.favorite = UINT32_MAX;
+        }
+        c.resize(18); // no more than 4 pages stream: nothing to choose
+        for (int i = 0; i < 6; ++i) {
+            assert(!step(1) && c.stream->synced());
+        }
+    }
+    unsetenv("LLAMA_KV_STREAM_SELECT");
+    unsetenv("LLAMA_KV_STREAM_SELECT_EVERY");
+    printf("  page selection: ok\n");
+}
+
 static void test_budget(fake_device & device) {
     g_paged_prefill = true;
     cache c(device, 4, 24, 9);
@@ -417,15 +531,33 @@ static void test_budget(fake_device & device) {
     printf("  budgets: ok\n");
 }
 
-int main() {
+// an argument runs one part: base, or the seed of a random run (1 to 6, 11 to 14 with page selection)
+int main(int argc, char ** argv) {
+    const uint32_t only = argc > 1 ? atoi(argv[1]) : 0;
     setenv("LLAMA_KV_STREAM_TIMEOUT", "10", 1);
     ggml_time_init();
     fake_device device;
 
-    test_budget(device);
-    test_split(device);
-    for (uint32_t seed = 1; seed <= 6; ++seed) {
+    if (only == 0) {
+        test_budget(device);
+        test_split(device);
+        test_select(device);
+    }
+    if (argc > 1 && only == 0) {
+        printf("all ok\n");
+        return 0;
+    }
+    for (uint32_t seed = only ? only : 1; seed <= (only ? std::min(only, 6u) : 6u); ++seed) {
         g_max_delay_us = seed % 3 == 0 ? 400 : seed % 3 == 1 ? 0 : 40;
+        for (bool paged : { true, false }) {
+            test_random(device, seed, paged, 400, true);
+        }
+    }
+    // the same with page selection
+    setenv("LLAMA_KV_STREAM_SELECT", "4", 1);
+    setenv("LLAMA_KV_STREAM_SELECT_EVERY", "3", 1);
+    for (uint32_t seed = only ? std::max(only, 11u) : 11; seed <= (only ? only : 14u); ++seed) {
+        g_max_delay_us = seed % 2 ? 40 : 0;
         for (bool paged : { true, false }) {
             test_random(device, seed, paged, 400, true);
         }

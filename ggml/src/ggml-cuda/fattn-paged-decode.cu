@@ -109,6 +109,8 @@ static bool pd_shapes_ok(int device, const ggml_tensor * dst, int64_t max_nb) {
     }
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) return false;
     if (K->nb[1] % 16 || K->nb[2] % 16 || V->nb[1] % 16 || V->nb[2] % 16) return false;
+    // page selection has instances for the f16 mask and the small batches of decode
+    if (ggml_flash_attn_ext_selects(dst) && (Q->ne[1] > PD_DECODE_MAX_NB || cell_pos)) return false;
     if (Q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) return false;
     if (paged) {
         // the ring has the row layout of the pool (ggml_flash_attn_ext_set_kv_stream)
@@ -235,7 +237,7 @@ size_t ggml_cuda_fattn_paged_prefill_alloc_size(int device, const ggml_tensor * 
 // Launch shape of the decode kernel, and its split partials after dst in dst's allocation.
 struct pd_decode_shape {
     int n_kv, nb, n_heads, gqa, M_TILES, R, n_tiles, n_chunks, n_splits, chunks_per_split;
-    size_t dst_size, o_size, ml_size, lse_size;
+    size_t dst_size, o_size, ml_size, lse_size, w_size;
 
     pd_decode_shape(int device, const ggml_tensor * dst) {
         const ggml_tensor * Q     = dst->src[0];
@@ -259,14 +261,17 @@ struct pd_decode_shape {
         dst_size = GGML_PAD(ggml_nbytes(dst), 256);
         o_size   = GGML_PAD((size_t) n_splits * n_heads * n_tiles * R * PD_D * sizeof(float), 256);
         ml_size  = GGML_PAD((size_t) n_splits * n_heads * n_tiles * R * sizeof(float2), 256);
-        // split attention: this part's log-sum-exp, for the merge
-        lse_size = ggml_flash_attn_ext_get_split(dst) ? GGML_PAD((size_t) nb * Q->ne[2] * sizeof(float), 256) : 0;
+        // split attention: this part's log-sum-exp, for the merge; page selection: for the page weights, with the
+        // chunks' own
+        const bool sel = ggml_flash_attn_ext_selects(dst);
+        lse_size = sel || ggml_flash_attn_ext_get_split(dst) ? GGML_PAD((size_t) nb * Q->ne[2] * sizeof(float), 256) : 0;
+        w_size   = sel ? GGML_PAD((size_t) n_chunks * n_heads * n_tiles * R * sizeof(float), 256) : 0;
     }
 };
 
 size_t ggml_cuda_fattn_paged_decode_alloc_size(int device, const ggml_tensor * dst) {
     const pd_decode_shape sh(device, dst);
-    return sh.dst_size + sh.o_size + sh.ml_size + sh.lse_size;
+    return sh.dst_size + sh.o_size + sh.ml_size + sh.lse_size + sh.w_size;
 }
 
 // Split attention (ggml_flash_attn_ext_set_kv_stream, SPLIT): Q goes to the other processor before this part attends, and that
@@ -340,6 +345,8 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     // reserved after dst by ggml_cuda_fattn_paged_decode_alloc_size()
     float  * O_part  = (float *)  ((char *) dst->data + sh.dst_size);
     float2 * ML_part = (float2 *) ((char *) O_part + sh.o_size);
+    const bool sel   = ggml_flash_attn_ext_selects(dst);
+    float  * W       = sel ? (float *) ((char *) ML_part + sh.ml_size + sh.lse_size) : nullptr;
 
     const ggml_fa_split * split = ggml_flash_attn_ext_get_split(dst);
     const int32_t * tag = ggml_flash_attn_ext_get_tag(dst);
@@ -361,7 +368,12 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     const bool kq4 = K->type == GGML_TYPE_Q4_0; // Q4_0 K variant (Q4_0 V only, pd_shapes_ok); Q8_0 K otherwise
 #define PD_ARGS (const char *) Q->data, Q->nb[1], Q->nb[2], kv_k, kv_v, sync, \
         mask_data, mask_nb1, mask_col0, der.cell_pos, der.tok_lo, der.tok_hi, scale, n_kv, nb, n_chunks, chunks_per_split, \
-        O_part, ML_part
+        O_part, ML_part, W
+#define PD_LAUNCH_SEL(M, MT, G) do { \
+    if (kq4)      { pd_partial<M, true, MT, false, false, true,  G, true><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
+    else if (vq8) { pd_partial<M, true, MT, true,  false, false, G, true><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
+    else          { pd_partial<M, true, MT, false, false, false, G, true><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
+} while (0)
 #define PD_LAUNCH_D(M, P, MT, D) do { \
     if (gqa == 8) { \
         if (kq4)      { pd_partial<M, P, MT, false, D, true, 8><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
@@ -374,7 +386,16 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     } \
 } while (0)
 #define PD_LAUNCH(M, P, MT) PD_LAUNCH_D(M, P, MT, false)
-    if (n_tiles > 1) {
+    if (sel) {
+        // the shapes below, paged and with the f16 mask
+        if (M_TILES == 1) {
+            if (gqa == 8) { PD_LAUNCH_SEL(1, 4, 8); } else { PD_LAUNCH_SEL(1, 4, 6); }
+        } else if (nb <= 4) {
+            if (gqa == 8) { PD_LAUNCH_SEL(2, 4, 8); } else { PD_LAUNCH_SEL(2, 4, 6); }
+        } else {
+            if (gqa == 8) { PD_LAUNCH_SEL(2, 8, 8); } else { PD_LAUNCH_SEL(2, 8, 6); }
+        }
+    } else if (n_tiles > 1) {
         // a 32-row tile spans at most 7 query tokens; the derived mask only comes with more than 8 query tokens
         if (der.cell_pos) {
             if (table) { PD_LAUNCH_D(2, true, 8, true); } else { PD_LAUNCH_D(2, false, 8, true); }
@@ -390,17 +411,25 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
         if (table) { PD_LAUNCH(2, true, 8); } else { PD_LAUNCH(2, false, 8); }
     }
 #undef PD_LAUNCH
+#undef PD_LAUNCH_SEL
 #undef PD_LAUNCH_D
 #undef PD_ARGS
     CUDA_CHECK(cudaGetLastError());
     float * lse = nullptr;
     memcpy(&lse, dst->op_params + GGML_FA_PARAM_LSE, sizeof(lse));
-    if (split && !lse) {
+    if ((split || sel) && !lse) {
         lse = (float *) ((char *) ML_part + sh.ml_size);
     }
     pd_combine<<<dim3(nb * gqa, n_heads), PD_D, 0, stream>>>(O_part, ML_part, n_splits, n_tiles * R,
         (char *) dst->data, dst->nb[1], dst->nb[2], sync, lse, gqa);
     CUDA_CHECK(cudaGetLastError());
+    if (sel) {
+        const ggml_fa_kv_stream * kvs = ggml_flash_attn_ext_kvs(dst);
+        pd_page_weights<<<(int) ggml_flash_attn_ext_n_pages(dst), PD_NWARPS * 32, 0, stream>>>(W, lse, table, n_chunks, nb, gqa, n_heads,
+            n_tiles * R, kvs->weights);
+        pd_weights_signal<<<1, 1, 0, stream>>>((const int32_t *) dst->src[GGML_FA_SRC_KVS]->data, kvs->weights_ready);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (split) {
         pd_split_wait<<<1, 1, 0, stream>>>(tag, split->out_ready);
         pd_split_merge<<<dim3(nb, Q->ne[2]), PD_D, 0, stream>>>((char *) dst->data, dst->nb[1], dst->nb[2], lse,
