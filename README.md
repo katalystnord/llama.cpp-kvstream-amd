@@ -2,7 +2,8 @@
 
 KV streaming on AMD RDNA 4 cards with little memory: the KV cache lives in host RAM and the pages each step needs are
 streamed to the card. This is a fork of [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts)
-(his release r598 of llama.cpp for AMD RDNA cards) with KV streaming on top.
+(his release r604 of llama.cpp for AMD RDNA cards) with KV streaming on top. When he releases, our patches move onto the
+new release and `main` is replaced; the previous version stays available as a tag.
 
 - Results and project page: <https://katalystnord.github.io/llama.cpp-kvstream/>
 - The NVIDIA version: [llama.cpp-kvstream-nvidia](https://github.com/katalystnord/llama.cpp-kvstream-nvidia)
@@ -14,6 +15,15 @@ Switch it on with `--kv-stream`, and set the memory for resident pages with `--k
 `--kv-resident-mib-decode` (writing). It needs Flash Attention set explicitly (`-fa on`), one sequence or a unified
 cache, attention heads of size 256, and a q8_0 K cache with a q8_0 or q4_0 V cache, or q4_0 for both. `--kv-window N` is
 stew675's own long-context path; the two cannot be combined.
+
+## Branches
+
+| Branch | What it adds | State |
+|---|---|---|
+| `main` | KV streaming on r604 | tested on one RX 9070 16 GB |
+| `qwen4` | KV streaming for Qwen4 | builds; not tested on this release |
+| `quest` | decode reads a chosen part of the cache (Quest, approximate); not connected to KV streaming yet | builds; not tested on this release |
+| `bonsai-q2` | faster prompt reading for Q2_0 models through hipBLASLt, opt-in | builds; not tested on this release |
 
 ## Credits
 
