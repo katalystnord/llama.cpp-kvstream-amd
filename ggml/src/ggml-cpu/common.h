@@ -9,6 +9,7 @@
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
 #define GGML_FA_GQA_BLOCK 16 // K/V rows per block of the grouped-query decode path (ops.cpp)
+#define GGML_FA_GQA_MAX_NQ 64 // query vectors (query rows x query heads per KV head) a work item of it handles
 
 #ifdef __cplusplus
 

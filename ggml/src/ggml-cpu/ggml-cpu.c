@@ -3268,13 +3268,15 @@ struct ggml_cplan ggml_graph_plan(
                         int64_t NQ = N*(neq2/nek2);
                         int64_t G  = 1;
                         for (int64_t g = nek2; g > 1; --g) {
-                            if (nek2 % g == 0 && NQ*g <= 64) {
+                            if (nek2 % g == 0 && NQ*g <= GGML_FA_GQA_MAX_NQ) {
                                 G = g;
                                 break;
                             }
                         }
+                        // (larger ubatches do not take that path: their partials would be hundreds of MiB)
+                        const bool use_gqa = NQ <= GGML_FA_GQA_MAX_NQ;
                         NQ *= G;
-                        size_t gqa = sizeof(float)*(N*neq2*2*n_tasks*(2+DV) + n_tasks*(NQ*(DV + 2 + DK) + G*GGML_FA_GQA_BLOCK*DV + CACHE_LINE_SIZE/sizeof(float)));
+                        size_t gqa = !use_gqa ? 0 : sizeof(float)*(N*neq2*2*n_tasks*(2+DV) + n_tasks*(NQ*(DV + 2 + DK) + G*GGML_FA_GQA_BLOCK*DV + CACHE_LINE_SIZE/sizeof(float)));
 
                         cur += MAX(MAX(prefill, decode), gqa);
 
