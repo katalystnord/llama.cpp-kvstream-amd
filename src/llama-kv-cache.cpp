@@ -153,7 +153,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 2u)*n_layer*ggml_tensor_overhead()), // + the selector's two K bounds
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -330,6 +330,21 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+
+        // selected attention (LLAMA_SEL_QUEST=W > 0): per-block K bounds on the layer's device, beside the cache.
+        // Cell-indexed, so not under kv-stream (its rows are pool slots, not cells).
+        if (const char * e = getenv("LLAMA_SEL_QUEST"); e != nullptr && atoll(e) > 0 && has_k && n_stream == 1 &&
+                n_rows == kv_size) {
+            const char * eb = getenv("LLAMA_SEL_BLOCK");
+            const uint32_t B = eb != nullptr && atoll(eb) > 0 ? (uint32_t) atoll(eb) : 64;
+            if (n_rows % B == 0) {
+                ksel_block = B;
+                layers.back().ksel_max = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd_k_gqa, n_rows/B);
+                layers.back().ksel_min = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd_k_gqa, n_rows/B);
+                ggml_format_name(layers.back().ksel_max, "cache_ksel_max_l%d", il);
+                ggml_format_name(layers.back().ksel_min, "cache_ksel_min_l%d", il);
+            }
+        }
 
         // patch-restructure T5: the compact pool + page table for this layer live in llama-kv-region.cpp
         kv_pool_layer_tables(ctx, il, type_k, type_v, n_embd_k_gqa, n_embd_v_gqa, dev_layer, has_v,
@@ -1674,6 +1689,14 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_ksel(int32_t il, bool max) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return max ? layers[it->second].ksel_max : layers[it->second].ksel_min;
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
@@ -3533,6 +3556,22 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_ksel(int32_t il, bool max) const {
+    return kv->get_ksel(il, max);
+}
+
+bool llama_kv_cache_context::has_ksel() const {
+    return kv->has_ksel();
+}
+
+uint32_t llama_kv_cache_context::ksel_block() const {
+    return kv->ksel_block;
+}
+
+int64_t llama_kv_cache_context::ksel_n_blocks() const {
+    return kv->ksel_n_blocks();
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

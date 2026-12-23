@@ -739,7 +739,17 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                            kv_pool_cells < 0 ? "'auto'" : "a numeric size");
         }
         if (req != 0) {
-            // one page == one indexer block
+            // one page == one indexer block.  A model without an indexer can still use the pool when the selected
+            // attention (LLAMA_SEL_QUEST, the graph's Quest selector) chooses its cells: one page == one selector
+            // block, and one step reads at most its candidates (LLAMA_SEL_CAND, else W), one list per step.
+            const auto sel_env = [](const char * name, int64_t def) {
+                const char * e = getenv(name);
+                return e != nullptr && atoll(e) > 0 ? (int64_t) atoll(e) : def;
+            };
+            const int64_t sel_w     = sel_env("LLAMA_SEL_QUEST", 0);
+            const int64_t sel_block = sel_w > 0 ? sel_env("LLAMA_SEL_BLOCK", 64) : 0;
+            const int64_t sel_width = sel_w > 0 ? std::max(sel_w, sel_env("LLAMA_SEL_CAND", 0)) : 0;
+            const bool    sel_pool  = hparams.indexer_top_k == 0 && sel_block > 0;
             uint32_t page = 0;
             bool     uniform_page = true;
             bool     uniform_cell = true;
@@ -750,7 +760,7 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                 if (!hparams.has_kv(il) || (filter && !filter(il))) {
                     continue;
                 }
-                const uint32_t r = hparams.dsv4_compress_ratios[il];
+                const uint32_t r = sel_pool ? (uint32_t) sel_block : hparams.dsv4_compress_ratios[il];
                 if (r == 0) {
                     uniform_page = false;
                     break;
@@ -836,9 +846,12 @@ void llama_kv_cache::kv_window_setup(uint32_t kv_size, ggml_type type_k, ggml_ty
                 // several selections at once), so the pool is floored at one full decode band's worth of
                 // blocks.  The graph re-checks this per width (`kv_pool_serves`); the floor is what makes the
                 // band usable at all.
-                const int64_t width = std::min<int64_t>(kv_size, (int64_t) hparams.indexer_top_k + page - 1);
+                const int64_t width = std::min<int64_t>(kv_size,
+                        (sel_pool ? sel_width : (int64_t) hparams.indexer_top_k) + page - 1);
                 const uint32_t blocks_row = (uint32_t) ((width + page - 1)/page);
-                const uint32_t band = 8;   // the QSA decode band (`QSA_DECODE_BAND` in qwen4exp.cpp)
+                // the QSA decode band (`QSA_DECODE_BAND` in qwen4exp.cpp); the selector resolves ONE candidate list
+                // per step (shared by the step's tokens), so twice its width leaves room for reuse across steps
+                const uint32_t band = sel_pool ? 2 : 8;
                 uint32_t cells = std::max<uint32_t>(req, band*blocks_row*page);
                 // round up to whole pages: the pool is addressed in pages of `page` cells (the old shape
                 // padded to the cache's `n_pad`, which #31200 removed -- the cache is no longer padded).

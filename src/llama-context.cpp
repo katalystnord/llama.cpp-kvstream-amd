@@ -6112,6 +6112,14 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // the selected attention (LLAMA_SEL_ORACLE / LLAMA_SEL_QUEST) adds its scoring, ranking and bounds merge to each
+    // attention layer (~160 nodes), and where the block bounds are recomputed from the cache (the sliding-window
+    // path) ~12 more per 8192 cells of context
+    if (const char * e = getenv("LLAMA_SEL_QUEST"), * o = getenv("LLAMA_SEL_ORACLE");
+            (e != nullptr && atoll(e) > 0) || (o != nullptr && atoll(o) > 0)) {
+        res += model.hparams.n_layer_all*(160u + 12u*(cparams.n_ctx/8192u + 1u));
+    }
+
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
     // models with few tensors per layer (e.g. fused QKV)

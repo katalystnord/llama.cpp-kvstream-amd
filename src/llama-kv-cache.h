@@ -330,6 +330,18 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // selected attention: the layer's per-block K bounds (nullptr when the selector is off or the layer has none)
+    ggml_tensor * get_ksel(int32_t il, bool max) const;
+    bool          has_ksel() const { return ksel_block > 0; }
+    int64_t       ksel_n_blocks() const {
+        for (const auto & l : layers) {
+            if (l.ksel_max != nullptr) {
+                return l.ksel_max->ne[1];
+            }
+        }
+        return 0;
+    }
+    uint32_t      ksel_block = 0;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -455,6 +467,11 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // selected attention (LLAMA_SEL_QUEST): per block of ksel_block cells, the channel-wise max and min of K,
+        // F16 [n_embd_k_gqa, n_blocks], kept on the layer's device and merged as cells are written
+        ggml_tensor * ksel_max = nullptr;
+        ggml_tensor * ksel_min = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -737,6 +754,10 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
+    ggml_tensor * get_ksel(int32_t il, bool max) const;
+    bool          has_ksel() const;
+    uint32_t      ksel_block() const;
+    int64_t       ksel_n_blocks() const;
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
     // KV streaming (see llama_kv_cache::get_kv_stream_attn)

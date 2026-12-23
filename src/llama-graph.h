@@ -477,6 +477,12 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    // selected attention (LLAMA_SEL_QUEST): where the ubatch's tokens land among the blocks it touches, for the merge
+    // into the cache's per-block K bounds: sel_slot I64 [n_tokens] = cell - sel_blk[0]*B, sel_blk I32 [n_blk] (get_rows takes I32) =
+    // consecutive block ids from the first touched block
+    ggml_tensor * sel_slot = nullptr;
+    ggml_tensor * sel_blk  = nullptr;
+
     llm_attn_mask self_attn_mask;
 
     // note: assumes v_rot^2 == I

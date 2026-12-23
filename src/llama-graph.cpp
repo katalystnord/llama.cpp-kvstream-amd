@@ -20,6 +20,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "ggml-ext.h"
+#include "ggml-qsa.h"
 
 #include <cassert>
 #include <cmath>
@@ -113,6 +114,66 @@ static const llama_kv_cache_context * kq_derived_resolve_subcache(
         }
     }
     return nullptr;
+}
+
+// Selected attention in build_attn (0 or unset: off):
+//   LLAMA_SEL_ORACLE=W  the W cells of most attention mass (full attention scores: the quality ceiling)
+//   LLAMA_SEL_QUEST=W   W cells in blocks of LLAMA_SEL_BLOCK (64) picked by a Quest bound from per-block K min/max,
+//                       plus the first block (attention sink) and the newest LLAMA_SEL_RECENT (8) blocks
+static int64_t llama_graph_env_i64(const char * name, int64_t def) {
+    const char * e = getenv(name);
+    return e != nullptr && *e != '\0' ? std::max<int64_t>(0, atoll(e)) : def;
+}
+static int64_t llama_graph_sel_oracle() {
+    static const int64_t w = llama_graph_env_i64("LLAMA_SEL_ORACLE", 0);
+    return w;
+}
+static int64_t llama_graph_sel_quest() {
+    static const int64_t w = llama_graph_env_i64("LLAMA_SEL_QUEST", 0);
+    return w;
+}
+static int64_t llama_graph_sel_block() {
+    static const int64_t b = std::max<int64_t>(1, llama_graph_env_i64("LLAMA_SEL_BLOCK", 64));
+    return b;
+}
+static int64_t llama_graph_sel_recent() {
+    static const int64_t r = llama_graph_env_i64("LLAMA_SEL_RECENT", 8);
+    return r;
+}
+
+// LLAMA_SEL_CAND=C (> W): Quest picks C candidate cells (one list for the whole step), exact q.k over the candidates
+// picks the final W (the oracle's ranking, on C cells instead of the whole cache)
+// LLAMA_SEL_UNION=U: every query head's own top U blocks are always selected (a block one head needs is not outvoted
+// by the head-summed mass); the summed mass fills the rest of the W cells
+static int64_t llama_graph_sel_union() {
+    static const int64_t u = llama_graph_env_i64("LLAMA_SEL_UNION", 0);
+    return u;
+}
+
+static int64_t llama_graph_sel_cand() {
+    static const int64_t c = llama_graph_env_i64("LLAMA_SEL_CAND", 0);
+    return c;
+}
+
+// Per-block channel-wise max and min of the cached K, [D*H_kv, n_kv/B] F32 each. The cache is converted to F32 and
+// pooled a chunk of cells at a time so the temporaries stay small at long context. (Prototype: recomputed every
+// step from the whole cache; the selector proper keeps these up to date as cells are written.)
+static std::pair<ggml_tensor *, ggml_tensor *> llama_graph_k_block_bounds(ggml_context * ctx, ggml_tensor * k, int64_t B) {
+    const int64_t row   = k->ne[0]*k->ne[1];     // D*H_kv
+    const int64_t n_kv  = k->ne[2];
+    const int64_t chunk = std::max<int64_t>(B, (8192/B)*B);
+    ggml_tensor * kmax = nullptr;
+    ggml_tensor * kmin = nullptr;
+    for (int64_t c0 = 0; c0 < n_kv; c0 += chunk) {
+        const int64_t nc = std::min(chunk, n_kv - c0);
+        ggml_tensor * kc = ggml_view_2d(ctx, k, row, nc, k->nb[2], c0*k->nb[2]);
+        kc = ggml_cast(ctx, kc, GGML_TYPE_F32);
+        ggml_tensor * mx = ggml_pool_2d(ctx, kc, GGML_OP_POOL_MAX, 1, (int) B, 1, (int) B, 0, 0);
+        ggml_tensor * mn = ggml_neg(ctx, ggml_pool_2d(ctx, ggml_neg(ctx, kc), GGML_OP_POOL_MAX, 1, (int) B, 1, (int) B, 0, 0));
+        kmax = kmax ? ggml_concat(ctx, kmax, mx, 1) : mx;
+        kmin = kmin ? ggml_concat(ctx, kmin, mn, 1) : mn;
+    }
+    return { kmax, kmin };
 }
 
 // V3: build the packed kq mask for a cache context, and register the compact per-cell state that the
@@ -956,11 +1017,41 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// selected attention: where the ubatch's tokens land among the blocks it touches (sel_slot, sel_blk), for the merge
+// into the cache's per-block K bounds. Called by every input that carries an attention KV (plain and hybrid).
+static void llama_graph_set_input_sel(const llama_kv_cache_context * mctx, const ggml_tensor * self_k_idxs,
+        ggml_tensor * sel_slot, ggml_tensor * sel_blk) {
+    if (sel_slot && sel_slot->buffer && sel_blk && sel_blk->buffer && self_k_idxs && self_k_idxs->buffer) {
+        // from the cells the ubatch writes (k_idxs, already set): the first touched block and each token's slot
+        const int64_t * cells = (const int64_t *) self_k_idxs->data;
+        const int64_t   n     = self_k_idxs->ne[0];
+        const int64_t   B     = mctx->ksel_block();
+        const int64_t   n_blk = sel_blk->ne[0];
+        const int64_t   n_all = mctx->ksel_n_blocks();
+        int64_t c_min = cells[0];
+        for (int64_t i = 1; i < n; ++i) {
+            c_min = std::min(c_min, cells[i]);
+        }
+        const int64_t b0 = c_min / B;
+        int64_t * slot = (int64_t *) sel_slot->data;
+        int32_t * blk  = (int32_t *) sel_blk->data;
+        for (int64_t i = 0; i < n; ++i) {
+            // a token outside the n_blk blocks (cells not contiguous) goes to the last slot: the bound of that block
+            // only gets looser, and its own block misses it (rare: one ubatch writes a contiguous run)
+            slot[i] = std::min(cells[i] - b0*B, n_blk*B - 1);
+        }
+        for (int64_t j = 0; j < n_blk; ++j) {
+            blk[j] = (int32_t) std::min(b0 + j, n_all - 1);
+        }
+    }
+}
+
 void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     // the idxs are left unallocated when the KV cache is bypassed during training
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->set_input_k_idxs(self_k_idxs, ubatch);
     }
+    llama_graph_set_input_sel(mctx, self_k_idxs, sel_slot, sel_blk);
     if (self_v_idxs && self_v_idxs->buffer) {
         mctx->set_input_v_idxs(self_v_idxs, ubatch);
     }
@@ -1543,6 +1634,7 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    llama_graph_set_input_sel(mctx->get_attn(), inp_attn->self_k_idxs, inp_attn->sel_slot, inp_attn->sel_blk);
 
     // the mask stays unallocated when the qwen4exp QSA derived-visibility path never reads it
     // (set_input_attn_mask guards an unallocated mask internally)
@@ -3873,6 +3965,14 @@ std::unique_ptr<llm_graph_input_attn_kv> llm_graph_context::build_attn_inp_kv_im
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(mctx_cur, ubatch, cparams, true);
+
+        if (mctx_cur->has_ksel() && !cparams.training) {
+            const int64_t B = mctx_cur->ksel_block();
+            inp->sel_slot = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, ubatch.n_tokens);
+            inp->sel_blk  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) ubatch.n_tokens/B + 2);
+            ggml_set_input(inp->sel_slot);
+            ggml_set_input(inp->sel_blk);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3914,6 +4014,212 @@ static void build_attn_scale_kv_inputs(
             v = ggml_div(ctx, v, scale);
         }
     }
+}
+
+// Selected attention (pool-selector design, 2026-12-19), shared by the plain and the sliding-window (full-attention
+// layers) paths: decode and verify steps (n_tokens <= 8) attend only W cells through the QSA sparse kernel (one cell
+// list per token, shared by all heads, as the attendance pool's kernel takes it).
+//   LLAMA_SEL_ORACLE=W: the W cells with the most attention mass summed over the heads, from full attention (quality
+//                       ceiling only, no speed)
+//   LLAMA_SEL_QUEST=W:  blocks of LLAMA_SEL_BLOCK cells ranked by a per-block upper bound of q.k, from the bounds the
+//                       cache keeps (bounds_kept) or recomputed from K; the first block and the newest
+//                       LLAMA_SEL_RECENT blocks are always in
+// Returns the attention output [D*H_q, n_tokens] before the V rotation and wo, or nullptr when it does not apply.
+static ggml_tensor * llama_graph_build_sel_attn(
+        const llm_graph_context & gctx, const llama_kv_cache_context * mctx_cur, bool bounds_kept,
+        ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * kq_mask, float kq_scale, int il,
+        ggml_tensor * wids = nullptr, bool * resolved = nullptr) {
+    ggml_context * ctx0 = gctx.ctx0;
+    if (resolved) {
+        *resolved = false;
+    }
+    const int64_t sel_oracle = llama_graph_sel_oracle();
+    const int64_t sel_quest  = sel_oracle > 0 ? 0 : llama_graph_sel_quest();
+    const int64_t sel_w = sel_oracle > 0 ? sel_oracle : sel_quest;
+    if (sel_w <= 0 || gctx.cparams.training || gctx.n_tokens > 8 || kq_mask == nullptr || kq_mask->type != GGML_TYPE_F16 ||
+            (int64_t) mctx_cur->get_n_kv() <= sel_w || mctx_cur->get_k_scale(il) != nullptr ||
+            mctx_cur->get_v_scale(il) != nullptr) {
+        return nullptr;
+    }
+    if (sel_oracle <= 0 && k->ne[3] != 1) {
+        return nullptr;   // Quest: one stream
+    }
+    const int64_t n_stream = k->ne[3];
+    ggml_tensor * q_p = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream,
+            q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
+    q_p = ggml_permute(ctx0, q_p, 0, 2, 1, 3);                 // [D, n_tps, H_q, n_stream]
+    ggml_tensor * k_p = ggml_permute(ctx0, k, 0, 2, 1, 3);     // [D, n_kv, H_kv, n_stream]
+    ggml_tensor * v_p = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    ggml_tensor * idx = nullptr;
+    ggml_tensor * kv_rows_idx = nullptr;   // the pool's page table for idx, when the pool serves the step
+    if (sel_oracle > 0) {
+        ggml_tensor * kq = ggml_mul_mat(ctx0, k_p, q_p);           // [n_kv, n_tps, H_q, n_stream]
+        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);  // attention weights per head
+        kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 1, 2, 0, 3));  // [H_q, n_kv, n_tps, n_stream]
+        ggml_tensor * mass = ggml_sum_rows(ctx0, kq);               // [1, n_kv, n_tps, n_stream]
+        mass = ggml_reshape_2d(ctx0, mass, mass->ne[1], mass->ne[2]*mass->ne[3]);
+        idx = ggml_top_k(ctx0, mass, (int) sel_w);                  // I32 [W, n_tps*n_stream]
+        idx = ggml_reshape_4d(ctx0, idx, sel_w, q_p->ne[1], 1, n_stream);
+    } else {
+        // Quest: per block b and head h an upper bound of q.k over the block's cells,
+        // sum_d max(q_d kmax_d, q_d kmin_d) = relu(q).kmax + min(q, 0).kmin, as two matmuls (GQA broadcast)
+        GGML_ASSERT(n_stream == 1);
+        const int64_t B    = llama_graph_sel_block();
+        const int64_t D    = k->ne[0];
+        const int64_t H_kv = k->ne[1];
+        const int64_t n_kv = k->ne[2];
+        const int64_t nb   = n_kv / B;
+        const int64_t n_tps = q_p->ne[1];
+        // the attendance pool (cache in a pinned host mirror, a device pool of pages): the selection is resolved into
+        // the pool and attention reads the pool through the page table (as qwen4exp's indexer path does)
+        const bool two_stage = std::min<int64_t>(nb, llama_graph_sel_cand() / B) > std::min<int64_t>(nb, std::max<int64_t>(1, sel_w / B));
+        const bool pool = wids != nullptr && mctx_cur->has_kv_pool() &&
+                mctx_cur->kv_pool_serves(1u);   // one list per step, shared by its tokens
+        ggml_tensor * kvi = nullptr;   // pool rows, parallel to idx
+        ggml_tensor * kmax = nullptr;
+        ggml_tensor * kmin = nullptr;
+        if (ggml_tensor * smax = bounds_kept ? mctx_cur->get_ksel(il, true) : nullptr; smax != nullptr && (int64_t) mctx_cur->ksel_block() == B) {
+            // the bounds the cache keeps up to date (merged above, before this read)
+            ggml_tensor * smin = mctx_cur->get_ksel(il, false);
+            kmax = ggml_cast(ctx0, ggml_view_2d(ctx0, smax, smax->ne[0], nb, smax->nb[1], 0), GGML_TYPE_F32);
+            kmin = ggml_cast(ctx0, ggml_view_2d(ctx0, smin, smin->ne[0], nb, smin->nb[1], 0), GGML_TYPE_F32);
+        } else {
+            std::tie(kmax, kmin) = llama_graph_k_block_bounds(ctx0, k, B);    // [D*H_kv, nb], recomputed
+        }
+        kmax = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmax, D, H_kv, nb), 0, 2, 1, 3)); // [D, nb, H_kv]
+        kmin = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kmin, D, H_kv, nb), 0, 2, 1, 3));
+        ggml_tensor * qf  = ggml_cont(ctx0, q_p);                                // [D, n_tps, H_q]
+        ggml_tensor * qp  = ggml_relu(ctx0, qf);
+        ggml_tensor * qn  = ggml_sub(ctx0, qf, qp);
+        ggml_tensor * sc  = ggml_add(ctx0, ggml_mul_mat(ctx0, kmax, qp), ggml_mul_mat(ctx0, kmin, qn)); // [nb, n_tps, H_q]
+        // a block is visible when any of its cells is: the max over the block of the cell mask
+        // only the step's query rows: the mask is padded far past them, and every copy below scales with its height
+        ggml_tensor * mf  = ggml_cast(ctx0, ggml_view_2d(ctx0, kq_mask, nb*B, std::min<int64_t>(kq_mask->ne[1], n_tps),
+                kq_mask->nb[1], 0), GGML_TYPE_F32);
+        ggml_tensor * bm  = ggml_pool_2d(ctx0, mf, GGML_OP_POOL_MAX, (int) B, 1, (int) B, 1, 0, 0);    // [nb, n_tps_pad]
+        sc = ggml_soft_max_ext(ctx0, sc, bm, kq_scale, 0.0f);                    // bound "weights" per head
+        ggml_tensor * marks = nullptr;
+        if (const int64_t ku = std::min<int64_t>(nb, llama_graph_sel_union()); ku > 0) {
+            const int64_t H_q = sc->ne[2];
+            ggml_tensor * hi = ggml_top_k(ctx0, ggml_reshape_2d(ctx0, sc, nb, n_tps*H_q), (int) ku);   // [ku, n_tps*H_q]
+            const int64_t nm = ku*n_tps*H_q;
+            ggml_tensor * z  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, nb), 0.0f);
+            ggml_tensor * on = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, nm), 1e3f);
+            marks = ggml_reshape_1d(ctx0, ggml_set_rows(ctx0, z, on, ggml_reshape_1d(ctx0, hi, nm)), nb);   // [nb]
+        }
+        sc = ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 2, 0, 3));               // [H_q, nb, n_tps]
+        ggml_tensor * mass = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, sc), nb, n_tps);
+        // always the first block (attention sink) and the newest blocks of the window
+        const int64_t R = std::min<int64_t>(llama_graph_sel_recent(), nb);
+        ggml_tensor * ar    = ggml_arange(ctx0, 0.0f, (float) nb, 1.0f);       // [nb]
+        ggml_tensor * sink  = ggml_step(ctx0, ggml_scale_bias(ctx0, ar, -1.0f, 0.5f));
+        ggml_tensor * newer = ggml_step(ctx0, ggml_scale_bias(ctx0, ar, 1.0f, -((float) (nb - R) - 0.5f)));
+        ggml_tensor * bonus = ggml_scale(ctx0, ggml_add(ctx0, sink, newer), 1e6f);   // [nb]
+        mass = ggml_add(ctx0, mass, bonus);
+        if (marks != nullptr) {
+            mass = ggml_add(ctx0, mass, marks);   // below the sink/recent bonus, above any summed mass
+        }
+        const int64_t kb = std::min<int64_t>(nb, std::max<int64_t>(1, sel_w / B));
+        if (const int64_t kc = std::min<int64_t>(nb, llama_graph_sel_cand() / B); kc > kb) {
+            // stage 1: kc candidate blocks for the whole step (block mass summed over the step's tokens)
+            ggml_tensor * m1 = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, mass)));   // [1, nb]
+            m1 = ggml_reshape_2d(ctx0, m1, nb, 1);
+            ggml_tensor * cbk = ggml_top_k(ctx0, m1, (int) kc);                                  // I32 [kc, 1]
+            const int64_t C = B*kc;
+            ggml_tensor * cf = ggml_reshape_3d(ctx0, ggml_cast(ctx0, cbk, GGML_TYPE_F32), 1, kc, 1);
+            cf = ggml_repeat(ctx0, ggml_scale(ctx0, cf, (float) B), ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, B, kc, 1));
+            cf = ggml_add(ctx0, cf, ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) B, 1.0f), B, 1, 1));
+            cf = ggml_reshape_2d(ctx0, cf, 1, C);                                                 // cell ids, F32 [1, C]
+            ggml_tensor * ci = ggml_cast(ctx0, ggml_reshape_1d(ctx0, cf, C), GGML_TYPE_I32);
+            // stage 2: exact scores over the candidates, every head and token, mass summed as the oracle does
+            ggml_tensor * k2  = ggml_view_2d(ctx0, k, D*H_kv, n_kv, k->nb[2], 0);
+            ggml_tensor * kc2 = nullptr;
+            ggml_tensor * tbl = nullptr;
+            if (pool) {
+                tbl = mctx_cur->build_kv_pool_resolve(ctx0, ggml_reshape_4d(ctx0, ci, C, 1, 1, 1), wids, il);
+                ggml_build_forward_expand(gctx.gf, tbl);
+                ggml_tensor * kpool = mctx_cur->get_k_pool(ctx0, il);                             // [D, H_kv, cells]
+                kc2 = ggml_get_rows(ctx0, ggml_view_2d(ctx0, kpool, D*H_kv, kpool->ne[2], kpool->nb[2], 0),
+                        ggml_reshape_1d(ctx0, tbl, C));                                           // F32 [D*H_kv, C]
+            } else {
+                kc2 = ggml_get_rows(ctx0, k2, ci);                                                // F32 [D*H_kv, C]
+            }
+            kc2 = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, kc2, D, H_kv, C), 0, 2, 1, 3)); // [D, C, H_kv]
+            ggml_tensor * s2 = ggml_mul_mat(ctx0, kc2, qf);                                      // [C, n_tps, H_q]
+            ggml_tensor * mt = ggml_cont(ctx0, ggml_transpose(ctx0, mf));                         // [mask rows, nb*B]
+            ggml_tensor * mc = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_get_rows(ctx0, mt, ci))); // [C, mask rows]
+            s2 = ggml_soft_max_ext(ctx0, s2, mc, kq_scale, 0.0f);
+            s2 = ggml_cont(ctx0, ggml_permute(ctx0, s2, 2, 0, 1, 3));                            // [n_tps, H_q, C]
+            ggml_tensor * m2 = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, s2, n_tps*s2->ne[1], C)); // [1, C]
+            m2 = ggml_reshape_2d(ctx0, m2, C, 1);
+            // the first block and the newest blocks stay in
+            ggml_tensor * bc = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, bonus, 1, nb), cbk);     // [1, kc]
+            bc = ggml_repeat(ctx0, bc, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, B, kc));
+            m2 = ggml_add(ctx0, m2, ggml_reshape_2d(ctx0, bc, C, 1));
+            const int64_t W = std::min<int64_t>(C, sel_w);
+            ggml_tensor * pos = ggml_top_k(ctx0, m2, (int) W);                                   // I32 [W, 1]
+            ggml_tensor * cw  = ggml_get_rows(ctx0, cf, ggml_reshape_1d(ctx0, pos, W));            // F32 [1, W]
+            cw = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, cw, W, 1), ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, W, n_tps));
+            idx = ggml_reshape_4d(ctx0, ggml_cast(ctx0, cw, GGML_TYPE_I32), W, n_tps, 1, 1);
+            if (tbl != nullptr) {
+                ggml_tensor * tf = ggml_reshape_2d(ctx0, ggml_cast(ctx0, tbl, GGML_TYPE_F32), 1, C);
+                ggml_tensor * kw = ggml_get_rows(ctx0, tf, ggml_reshape_1d(ctx0, pos, W));          // [1, W]
+                kw = ggml_repeat(ctx0, ggml_reshape_2d(ctx0, kw, W, 1), ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, W, n_tps));
+                kvi = ggml_reshape_4d(ctx0, ggml_cast(ctx0, kw, GGML_TYPE_I32), W, n_tps, 1, 1);
+            }
+        } else {
+            // ONE list for the whole step (block mass summed over its tokens): a verify batch reads one set of cells,
+            // not one per token, and the pool resolves one list (the causal mask still applies per token)
+            ggml_tensor * m1 = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, mass))), nb, 1);
+            ggml_tensor * bi = ggml_top_k(ctx0, m1, (int) kb);                      // I32 [kb, 1]
+            // block ids to cell ids: b*B + [0, B)
+            ggml_tensor * bf = ggml_reshape_3d(ctx0, ggml_cast(ctx0, bi, GGML_TYPE_F32), 1, kb, 1);
+            bf = ggml_scale(ctx0, bf, (float) B);
+            bf = ggml_repeat(ctx0, bf, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, B, kb, 1));
+            bf = ggml_add(ctx0, bf, ggml_reshape_3d(ctx0, ggml_arange(ctx0, 0.0f, (float) B, 1.0f), B, 1, 1));
+            ggml_tensor * one = ggml_cast(ctx0, ggml_reshape_2d(ctx0, bf, B*kb, 1), GGML_TYPE_I32);       // [B*kb, 1]
+            const auto per_token = [&](ggml_tensor * l) {   // the shared list, once per token
+                ggml_tensor * f = ggml_cast(ctx0, l, GGML_TYPE_F32);
+                f = ggml_repeat(ctx0, f, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, B*kb, n_tps));
+                return ggml_reshape_4d(ctx0, ggml_cast(ctx0, f, GGML_TYPE_I32), B*kb, n_tps, 1, 1);
+            };
+            idx = n_tps == 1 ? ggml_reshape_4d(ctx0, one, B*kb, 1, 1, 1) : per_token(one);
+            if (pool) {
+                ggml_tensor * tbl = mctx_cur->build_kv_pool_resolve(ctx0, ggml_reshape_4d(ctx0, one, B*kb, 1, 1, 1), wids, il);
+                ggml_build_forward_expand(gctx.gf, tbl);
+                kvi = n_tps == 1 ? tbl : per_token(ggml_reshape_2d(ctx0, tbl, B*kb, 1));
+            }
+        }
+        if (kvi != nullptr) {
+            k_p = ggml_permute(ctx0, mctx_cur->get_k_pool(ctx0, il), 0, 2, 1, 3);
+            v_p = ggml_permute(ctx0, mctx_cur->get_v_pool(ctx0, il), 0, 2, 1, 3);
+            kv_rows_idx = kvi;
+            if (resolved) {
+                *resolved = true;
+            }
+        }
+    }
+    gctx.cb(idx, "sel_idx", il);
+    {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            LLAMA_LOG_INFO("%s: selected attention: %s, W = %lld cells, n_kv = %u, %lld query rows, bounds %s\n", __func__,
+                    sel_oracle > 0 ? "oracle" : "quest", (long long) sel_w, mctx_cur->get_n_kv(), (long long) q_p->ne[1],
+                    sel_oracle > 0 ? "n/a" : (bounds_kept && mctx_cur->get_ksel(il, true) != nullptr ? "kept by the cache" : "recomputed"));
+        }
+    }
+
+    ggml_tensor * cur = ggml_flash_attn_qsa(ctx0, q_p, k_p, v_p, idx, kq_mask, kq_scale, 0.0f, nullptr, nullptr);
+    ggml_flash_attn_qsa_set_prec(cur, GGML_PREC_F32);
+    if (kv_rows_idx != nullptr) {
+        // the K/V gather follows the page table; the mask keeps the cell ids
+        ggml_flash_attn_qsa_set_kv_idx(cur, kv_rows_idx);
+    }
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+    gctx.cb(cur, "kqv_out", il);
+    return cur;
 }
 
 ggml_tensor * llm_graph_context::build_attn(
@@ -4003,6 +4309,34 @@ ggml_tensor * llm_graph_context::build_attn(
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+
+            // selected attention: merge the ubatch's K into the per-block bounds (max into max, min into min). The
+            // tokens are scattered into their blocks' slots (the rest -inf / +inf), pooled per block, and merged with
+            // the stored bound; a merged bound stays an upper bound after a rollback, just a looser one.
+            if (inp->sel_slot != nullptr && mctx_cur->get_ksel(il, true) != nullptr) {
+                const int64_t B     = mctx_cur->ksel_block();
+                const int64_t row   = k_cur->ne[0]*k_cur->ne[1];
+                const int64_t n_blk = inp->sel_blk->ne[0];
+                ggml_tensor * k2 = ggml_reshape_2d(ctx0, ggml_cont(ctx0, k_cur), row, k_cur->ne[2]);
+                for (int which = 0; which < 2; ++which) {
+                    const bool is_max = which == 0;
+                    ggml_tensor * dst = mctx_cur->get_ksel(il, is_max);
+                    ggml_tensor * src = is_max ? k2 : ggml_neg(ctx0, k2);           // min = -max(-x)
+                    ggml_tensor * tmp = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, row, n_blk*B), -65504.0f);
+                    tmp = ggml_set_rows(ctx0, tmp, src, inp->sel_slot);
+                    ggml_tensor * pm  = ggml_pool_2d(ctx0, tmp, GGML_OP_POOL_MAX, 1, (int) B, 1, (int) B, 0, 0); // [row, n_blk]
+                    ggml_tensor * old = ggml_get_rows(ctx0, dst, inp->sel_blk);                                  // F32
+                    if (!is_max) {
+                        old = ggml_neg(ctx0, old);
+                    }
+                    // max(a, b) = (a + b + |a - b|) / 2
+                    ggml_tensor * mg = ggml_scale(ctx0, ggml_add(ctx0, ggml_add(ctx0, old, pm), ggml_abs(ctx0, ggml_sub(ctx0, old, pm))), 0.5f);
+                    if (!is_max) {
+                        mg = ggml_neg(ctx0, mg);
+                    }
+                    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, mg, inp->sel_blk));
+                }
+            }
         }
 
         if (inp->self_kv_pages) {
@@ -4050,6 +4384,34 @@ ggml_tensor * llm_graph_context::build_attn(
     }
     if (kv_attn.split) {
         kv_attn.split->scale = kq_scale;
+    }
+
+    bool sel_resolved = false;
+    ggml_tensor * sel_cur = nullptr;
+    if (!inp->self_kv_pages && kv_rows == nullptr && kq_b == nullptr && sinks == nullptr && !cparams.training) {
+        sel_cur = llama_graph_build_sel_attn(*this, mctx_cur, inp->sel_slot != nullptr, q, k, v, kq_mask, kq_scale, il,
+                inp->get_k_idxs(), &sel_resolved);
+    }
+    // the attendance pool: a batch that wrote the mirror without resolving unmaps the pages it wrote (as qwen4exp)
+    if (!sel_resolved && !cparams.training && mctx_cur->has_kv_pool()) {
+        if (ggml_tensor * drop = mctx_cur->build_kv_pool_drop(ctx0, inp->get_k_idxs(), il)) {
+            ggml_build_forward_expand(gf, drop);
+        }
+    }
+    {
+        if (ggml_tensor * cur = sel_cur) {
+
+            if (inp->self_v_rot[il]) {
+                cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+            }
+            if (wo) {
+                cur = build_lora_mm(wo, cur);
+            }
+            if (wo_b) {
+                cur = ggml_add(ctx0, cur, wo_b);
+            }
+            return cur;
+        }
     }
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_attn, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
@@ -4375,9 +4737,17 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
-    gctx.cb(cur, "kqv_out", il);
+    // selected attention on the full-attention layers (their per-block bounds are recomputed: the merge is in the plain
+    // path only so far)
+    ggml_tensor * cur = nullptr;
+    if (!is_swa && !use_kv_cur && kv_rows == nullptr && bias == nullptr && sinks == nullptr && v_mla == nullptr) {
+        cur = llama_graph_build_sel_attn(gctx, mctx_cur, false, q, k, v, kq_mask, kq_scale, il);
+    }
+    if (cur == nullptr) {
+        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+        gctx.cb(cur, "kqv_out", il);
+    }
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
