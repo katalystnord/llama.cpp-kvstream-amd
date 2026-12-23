@@ -6,7 +6,8 @@
 #include <cstdlib>
 #include <vector>
 
-#if defined(GGML_USE_HIP)
+// ROCr is Linux only
+#if defined(GGML_USE_HIP) && defined(__linux__)
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
 
@@ -170,7 +171,7 @@ static bool ggml_cuda_copy_engine_done(ggml_backend_copy_engine_t ce, int i) {
     return true;
 }
 
-#endif // defined(GGML_USE_HIP)
+#endif // defined(GGML_USE_HIP) && defined(__linux__)
 
 static void * ggml_cuda_copy_engine_alloc_shared(ggml_backend_copy_engine_t ce, size_t size) {
     ggml_cuda_set_device(ce->device);
@@ -232,5 +233,9 @@ static const ggml_backend_copy_engine_i ggml_cuda_copy_engine_iface = {
 };
 
 const ggml_backend_copy_engine_i * ggml_cuda_copy_engine_get_iface(void) {
+#if defined(GGML_USE_HIP) && !defined(__linux__)
+    // a HIP stream's copies can end up behind a copy that waits for a kernel that waits for them (see above)
+    return nullptr;
+#endif
     return &ggml_cuda_copy_engine_iface;
 }
