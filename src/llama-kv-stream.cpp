@@ -19,6 +19,17 @@ static inline void cpu_relax() {
 #endif
 }
 
+// flags in memory shared with the device
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "the shared flags are plain 32-bit words");
+
+static inline uint32_t flag_load(const uint32_t * p) {
+    return reinterpret_cast<const std::atomic<uint32_t> *>(p)->load(std::memory_order_acquire);
+}
+
+static inline void flag_store(uint32_t * p, uint32_t v) {
+    reinterpret_cast<std::atomic<uint32_t> *>(p)->store(v, std::memory_order_release);
+}
+
 llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_slots, uint32_t n_slots_decode, uint32_t kv_size,
         ggml_backend_dev_t dev, bool no_alloc) :
     layers(layers), n_slots(n_slots), kv_size(kv_size), n_pages((kv_size + page_size - 1)/page_size), dev(dev) {
@@ -56,11 +67,11 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
     if (streams) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto get_iface = (ggml_backend_copy_engine_get_iface_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_engine");
-        if (!get_iface) {
+        ce_iface = get_iface ? get_iface() : nullptr;
+        if (!ce_iface) {
             throw std::runtime_error(format("KV streaming: the resident budgets cannot hold all %u pages, and %s has no "
                                             "copy engine to stream the rest", n_pages, ggml_backend_dev_name(dev)));
         }
-        ce_iface = get_iface();
         if (!no_alloc) {
             ce    = ce_iface->init(dev, n_events);
             flags = (uint32_t *) ce_iface->alloc_shared(ce, 2*layers.size()*sizeof(uint32_t));
@@ -408,7 +419,8 @@ void llama_kv_stream::evict(uint32_t page) {
     layout_id++;
 }
 
-void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv) {
+void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv,
+        const std::function<bool(uint32_t page)> & visible) {
     GGML_ASSERT(n_kv % page_size == 0);
 
     n_prepared++;
@@ -475,25 +487,31 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     // the attended pages that are not resident stream: packed for the decode kernel, in place for a gather
     const bool decode = cells.size() <= decode_max_tokens || prefill_paged;
 
+    // a gather's graph writes the resident pages into the slots without waiting for the copy engine: a prefetch still
+    // on its way there would land on top of them
+    if (!decode) {
+        drain();
+    }
+
     std::fill(page_ring.begin(), page_ring.end(), -1);
     n_streamed = 0;
 
     // split attention: the CPU takes its share of the pages that would stream, the oldest ones, while they form one
-    // block from the first page (the oldest pages are the first to leave the pool, so they usually do)
+    // block from the first page (the oldest pages are the first to leave the pool, so they usually do). It attends them
+    // without a mask, so only pages whose every cell each query token may see
     n_split = 0;
     if (split_q) {
         const bool decode_ub = cells.size() <= decode_max_tokens;
-        uint32_t n_lead = 0;
-        while (n_lead < n_att && page_slot[n_lead] < 0) {
-            n_lead++;
-        }
         uint32_t n_out = 0;
         for (uint32_t p = 0; p < n_att; ++p) {
             n_out += page_slot[p] < 0;
         }
         const float share = tuner.on ? split_tune(n_out, decode_ub, *std::min_element(cells.begin(), cells.end())) : split_frac;
         if (decode_ub) {
-            n_split = std::min(n_lead, (uint32_t) (share*n_out));
+            const uint32_t n_want = std::min(n_att, (uint32_t) (share*n_out));
+            while (n_split < n_want && page_slot[n_split] < 0 && visible(n_split)) {
+                n_split++;
+            }
         }
     }
 
@@ -589,7 +607,7 @@ void llama_kv_stream::log_state() const {
             (unsigned long long) n_enqueued.load(), (unsigned long long) n_published.load());
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
         LLAMA_LOG_ERROR("%s:   layer %2zu: ready %u consumed %u\n", __func__, ikv,
-                __atomic_load_n(ready(ikv), __ATOMIC_ACQUIRE), __atomic_load_n(consumed(ikv), __ATOMIC_ACQUIRE));
+                flag_load(ready(ikv)), flag_load(consumed(ikv)));
     }
 }
 
@@ -607,7 +625,7 @@ void llama_kv_stream::copier_main() {
 
         if (reader[s].ikv >= 0) {
             const span r = reader[s];
-            if (!wait_for([&]() { return __atomic_load_n(consumed(r.ikv), __ATOMIC_ACQUIRE) >= r.tag; },
+            if (!wait_for([&]() { return flag_load(consumed(r.ikv)) >= r.tag; },
                           "the attention to release a slot", r.ikv, r.tag)) {
                 return false;
             }
@@ -676,7 +694,7 @@ void llama_kv_stream::copier_main() {
             }
             first = std::min(n_prefetch, n_layer);
             for (int32_t ikv = 0; ikv < first; ++ikv) {
-                __atomic_store_n(flags + ikv, j.tag, __ATOMIC_RELEASE);
+                flag_store(flags + ikv, j.tag);
                 reader[ikv % 2] = { ikv, j.tag };
             }
         }
@@ -733,7 +751,7 @@ void llama_kv_stream::publisher_main() {
         }
 
         if (!sp.prefetch) {
-            __atomic_store_n(flags + sp.ikv, sp.tag, __ATOMIC_RELEASE);
+            flag_store(flags + sp.ikv, sp.tag);
         }
         n_published.store(++g, std::memory_order_release);
     }
@@ -888,7 +906,7 @@ void llama_kv_stream::splitter_main() {
         // the layers in graph order: each starts when the GPU has handed over its Q
         for (int32_t ikv = 0; ikv < n_layer; ++ikv) {
             const int64_t t0 = ggml_time_us();
-            if (!wait_for([&]() { return __atomic_load_n(split_flags + ikv, __ATOMIC_ACQUIRE) >= job.tag; },
+            if (!wait_for([&]() { return flag_load(split_flags + ikv) >= job.tag; },
                     "Q for split attention", ikv, job.tag)) {
                 return;
             }
@@ -900,7 +918,7 @@ void llama_kv_stream::splitter_main() {
             } else {
                 split_layer(ikv, job.n_rows, job.n_tok);
             }
-            __atomic_store_n(split_flags + n_layer + ikv, job.tag, __ATOMIC_RELEASE);
+            flag_store(split_flags + n_layer + ikv, job.tag);
             // the wait for layer 0 includes the time between ubatches
             t_wait   += ikv > 0 ? t1 - t0 : 0;
             t_attend += ggml_time_us() - t1;
@@ -960,6 +978,48 @@ void llama_kv_stream::drain() {
     }, "the copy queue to drain", -1, tag);
     // after the wait: a job still running could take the new epoch for its prefetch
     epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void llama_kv_stream::cancel() {
+    // no attention is left that could release the slots or hand over Q for the current tags: do it in its place, so that
+    // the threads finish the work queued for the graph that did not run
+    if (copier.joinable()) {
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            flag_store(consumed(ikv), tag);
+        }
+    }
+    if (splitter.joinable()) {
+        const size_t n_layer = layers.size();
+        for (size_t ikv = 0; ikv < n_layer; ++ikv) {
+            flag_store(split_flags + ikv, split_tag);
+        }
+        wait_for([&]() { return flag_load(split_flags + 2*n_layer - 1) >= split_tag; }, "split attention to finish",
+                (int32_t) n_layer - 1, split_tag);
+    }
+    drain();
+}
+
+void llama_kv_stream::check_budget(uint32_t n_ubatch, size_t size_decode) const {
+    // a ubatch's cells are resident; they start anywhere in a page
+    const uint32_t n_min = std::min(n_pages, std::max(8u, n_ubatch/page_size + 2));
+    if (n_slots < n_min) {
+        throw std::runtime_error(format("KV streaming: the resident budget holds %u pages, at least %u are needed for "
+                "ubatches of %u tokens", n_slots, n_min, n_ubatch));
+    }
+    if (size_decode == 0 || !ring_packed()) {
+        return;
+    }
+    // the decode budget also holds the slots, which grow with the context: it has to do for a full one
+    size_t page_pool = 0;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        page_pool += page_size*(row_size(ikv, false) + row_size(ikv, true));
+    }
+    const uint32_t n_dec = std::min(n_pages, 8u);
+    const size_t   need  = n_dec*page_pool + std::max(n_pages - n_dec, 1u)*ring_page_size();
+    if (size_decode < need) {
+        throw std::runtime_error(format("KV streaming: the decode budget (%zu MiB) is too small for a context of %u "
+                "tokens, at least %zu MiB are needed", size_decode/(1024*1024), kv_size, need/(1024*1024) + 1));
+    }
 }
 
 int64_t llama_kv_stream::row(uint32_t cell) const {

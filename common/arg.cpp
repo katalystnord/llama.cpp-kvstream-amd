@@ -965,6 +965,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
 
+    if (params.kv_resident_size > 0 && !params.kv_stream) {
+        throw std::invalid_argument("error: --kv-resident-mib requires --kv-stream\n");
+    }
     if (params.kv_resident_size_decode > 0 && !params.kv_stream) {
         throw std::invalid_argument("error: --kv-resident-mib-decode requires --kv-stream\n");
     }

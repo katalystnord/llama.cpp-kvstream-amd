@@ -43,6 +43,7 @@ void llama_context::kv_stream_attach(const llama_context_params & params) {
         for (auto & backend : backends) {
             if (ggml_backend_get_device(backend.get()) == kv_stream->device()) {
                 kv_stream->set_backend(backend.get(), model.hparams.n_head());
+                kv_stream->check_budget(cparams.n_ubatch, cparams.kv_resident_size_decode);
             }
         }
         if (cparams.kv_resident_size_decode > 0 && cparams.kv_resident_size_decode < cparams.kv_resident_size) {
@@ -57,6 +58,13 @@ void llama_context::kv_stream_attach(const llama_context_params & params) {
     if (cparams.kv_resident_size_decode > 0 && params.ctx_other) {
         phase_leader = params.ctx_other;
         phase_leader->phase_followers.push_back(this);
+    }
+}
+
+void llama_context::kv_stream_cancel() {
+    if (llama_kv_stream * kv_stream = memory ? memory->get_kv_stream() : nullptr) {
+        synchronize();
+        kv_stream->cancel();
     }
 }
 

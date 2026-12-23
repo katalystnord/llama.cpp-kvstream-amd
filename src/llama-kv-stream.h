@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -120,8 +121,16 @@ public:
     // the attended pages of the current ubatch as runs of consecutive pool or ring pages
     const ggml_fa_page_runs * page_runs() const { return &runs_desc; }
 
+    // throws if the pool cannot hold a ubatch, or the decode budget (0: none) a full context
+    void check_budget(uint32_t n_ubatch, size_t size_decode) const;
+
     // before a ubatch writes `cells`, with [0, n_kv) attended: place the pages, and queue the copies of the streamed ones
-    void prepare(const std::vector<uint32_t> & cells, uint32_t n_kv);
+    // visible(page): every query token of the ubatch may attend every cell of the page (split attention has no mask)
+    void prepare(const std::vector<uint32_t> & cells, uint32_t n_kv, const std::function<bool(uint32_t page)> & visible);
+
+    // the graph of the last prepare() failed or was never computed, and the backend is idle: release what the copy and
+    // split threads wait for
+    void cancel();
 
     // pool row of a cell whose page is resident
     int64_t row(uint32_t cell) const;

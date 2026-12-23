@@ -367,7 +367,7 @@ public:
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     // KV streaming: place the pages of an applied ubatch that is about to be computed
-    void prepare_stream(const slot_info & sinfo, uint32_t n_kv);
+    void prepare_stream(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch);
 
     //
     // input API
@@ -630,6 +630,7 @@ private:
             ggml_type type_v, uint32_t n_layer, const layer_filter_cb & filter, bool unsupported, uint32_t & n_slots_decode) const;
     // zero restored cells where they live (host store or pool slot)
     void kv_stream_zero_cells(const slot_info & sinfo, uint32_t strm);
+    void kv_stream_prepare(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch);
 
     size_t total_size() const;
 

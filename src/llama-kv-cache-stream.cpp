@@ -238,6 +238,31 @@ bool llama_kv_cache::kv_stream_needs_resize(uint32_t n_tokens) const {
     return kv_stream_pages_next(n_tokens) > stream->n_pool() + stream->n_ring();
 }
 
+void llama_kv_cache::kv_stream_prepare(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch) {
+    const auto & cells = v_cells[0];
+
+    llama_pos pos_min = ubatch.pos[0];
+    for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+        pos_min = std::min(pos_min, ubatch.pos[i]);
+    }
+
+    stream->prepare(sinfo.idxs[0], n_kv, [&](uint32_t page) {
+        const uint32_t c0 = page*llama_kv_stream::page_size;
+        const uint32_t c1 = std::min(c0 + llama_kv_stream::page_size, cells.size());
+        for (uint32_t c = c0; c < c1; ++c) {
+            if (cells.is_empty(c) || cells.pos_get(c) > pos_min) {
+                return false;
+            }
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                if (!cells.seq_has(c, ubatch.seq_id_unq[s])) {
+                    return false;
+                }
+            }
+        }
+        return c1 == c0 + llama_kv_stream::page_size;
+    });
+}
+
 void llama_kv_cache::set_input_kv_pages(ggml_tensor * dst, uint32_t n_kv) const {
     stream->set_input(dst, n_kv);
 }
