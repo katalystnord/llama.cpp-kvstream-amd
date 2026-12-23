@@ -264,7 +264,19 @@ struct cache {
             if (stream->selects()) {
                 check_selection(il, table, n_kv/page);
             }
+            uint32_t n_stream = 0;
             for (uint32_t p = stream->split_pages(); p < n_kv/page; ++p) {
+                if (!gather) {
+                    n_stream += table[p - stream->split_pages()] < 0 && table[p - stream->split_pages()] != GGML_FA_PAGE_SKIP;
+                }
+                if (!gather && !used(p)) {
+                    // masked: not streamed (a skipping ubatch may skip it), and a row that exists
+                    assert(table[p] == GGML_FA_PAGE_SKIP || (table[p] >= 0 && table[p] < (int32_t) stream->n_pool()));
+                    if (stream->selects()) {
+                        stream->fa_kv_stream(il)->weights[p] = 0.0f;
+                    }
+                    continue;
+                }
                 const bool skip = !gather && table[p - stream->split_pages()] == GGML_FA_PAGE_SKIP;
                 assert(!skip || stream->selects());
                 if (stream->selects()) {
@@ -296,6 +308,23 @@ struct cache {
             if (stream->split_pages() > 0) {
                 wait([&]() { return load(split->out_ready) >= split_tag; });
             }
+            assert(gather || (n_stream > 0) == stream->synced());
+            if (!gather && !stream->selects()) {
+                // the page runs of prefill: every used page once, where the table says it is
+                std::vector<uint8_t> covered(n_kv/page, 0);
+                for (int32_t i = 0; i < stream->page_runs()->n && stream->split_pages() == 0; ++i) {
+                    const auto & r = stream->page_runs()->runs[i];
+                    for (int32_t j = 0; j < r.n; ++j) {
+                        assert(!covered[r.page + j]);
+                        covered[r.page + j] = 1;
+                        const int32_t e = table[r.page + j];
+                        assert(e == (r.pool ? r.pos + j : -1 - (r.pos + j)));
+                    }
+                }
+                for (uint32_t p = 0; p < n_kv/page && stream->split_pages() == 0; ++p) {
+                    assert(covered[p] || !used(p));
+                }
+            }
             if (stream->selects() && measures) {
                 store(fa->weights_ready, sel_tag);
             }
@@ -305,10 +334,24 @@ struct cache {
         }
     }
 
+    // conversations: which of two each cell belongs to, and which the ubatch is of (bits)
+    std::vector<uint8_t> owner = std::vector<uint8_t>(n_pages*page, 0);
+    uint8_t              who   = 1;
+
+    bool used(uint32_t p) const {
+        for (uint32_t c = p*page; c < std::min((p + 1)*page, n_used); ++c) {
+            if (owner[c] & who) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // page selection
     uint32_t w_seed    = 0;    // the attention's taste
     bool     measures  = true; // false: the weights never arrive
     uint32_t n_skipped = 0;    // table entries in the last graph
+    std::vector<uint8_t> known = std::vector<uint8_t>(64, 0); // [page] of the conversations of that read
     std::vector<float> seen = std::vector<float>(64*64, 0.0f); // [layer][page] weights of the last full read
 
     uint32_t favorite  = UINT32_MAX; // the heaviest page
@@ -320,7 +363,12 @@ struct cache {
         float worst_in = INFINITY, best_out = -INFINITY;
         uint32_t n_in = 0, n_out = 0;
         for (uint32_t p = 0; p < n; ++p) {
+            if (!used(p)) {
+                seen[il*64 + p] = table[p] < 0 ? seen[il*64 + p] : 0.0f; // weighs nothing in this read
+                continue;
+            }
             if (table[p] == GGML_FA_PAGE_SKIP) {
+                assert(known[p]);
                 best_out = std::max(best_out, seen[il*64 + p]);
                 n_out++;
             } else if (table[p] < 0) {
@@ -332,7 +380,8 @@ struct cache {
             assert(n_in == 4 && worst_in >= best_out);
         } else {
             for (uint32_t p = 0; p < n; ++p) {
-                seen[il*64 + p] = weight(il, p);
+                known[p] = used(p);
+                seen[il*64 + p] = used(p) ? weight(il, p) : 0.0f;
             }
         }
     }
@@ -347,7 +396,12 @@ struct cache {
             cells[i] = n_used + i;
         }
         const uint32_t n_kv = GGML_PAD(n_used + n, page);
-        stream->prepare(cells, n_kv, visible);
+        for (uint32_t c : cells) {
+            owner[c] = who;
+        }
+        n_used += n; // the cells are taken before the pages are placed
+        stream->prepare(cells, n_kv, visible, [&](uint32_t p) { return used(p); });
+        n_used -= n;
         n_tag += stream->synced();
         if (!run) {
             stream->cancel();
@@ -363,7 +417,7 @@ struct cache {
 
 static bool all_visible(uint32_t) { return true; }
 
-static void test_random(fake_device & device, uint32_t seed, bool paged, int n_steps, bool resizes) {
+static void test_random(fake_device & device, uint32_t seed, bool paged, int n_steps, bool resizes, bool chats) {
     g_paged_prefill = paged;
     std::mt19937 rng(seed);
     cache c(device, 5, 24, 9);
@@ -375,6 +429,9 @@ static void test_random(fake_device & device, uint32_t seed, bool paged, int n_s
         const uint32_t room = c.n_pages*page - c.n_used;
         const uint32_t what = rng() % 100;
         c.w_seed = rng() % 50;
+        if (chats && rng() % 10 == 0) {
+            c.who = 1 + rng() % 3;
+        }
         if (what < 60) {
             const uint32_t n = 1 + rng() % 6;
             if (n <= room) c.ubatch(n, true, all_visible);
@@ -510,6 +567,49 @@ static void test_select(fake_device & device) {
     printf("  page selection: ok\n");
 }
 
+// two conversations: the pages of the idle one do not stream, and give up their slots
+static void test_idle(fake_device & device) {
+    g_paged_prefill = true;
+    cache c(device, 3, 24, 9);
+    const auto fill = [&](uint8_t who, int n) {
+        c.who = who;
+        for (int i = 0; i < n; ++i) {
+            c.ubatch(256, true, all_visible);
+        }
+    };
+    fill(1, 7);
+    fill(2, 8);
+    c.ubatch(1, true, all_visible); // 9 pages of the second: all resident, nothing of the first streams
+    assert(!c.stream->synced());
+    c.who = 1; // back to the first: its 7 pages come back a few at a time, then nothing streams
+    c.ubatch(1, true, all_visible);
+    assert(c.stream->synced());
+    c.ubatch(1, true, all_visible);
+    assert(!c.stream->synced());
+    c.who = 3; // both at once: 16 pages
+    c.ubatch(2, true, all_visible);
+    assert(c.stream->synced());
+    // with page selection: the other conversation's pages were not measured, so it starts with a full read
+    setenv("LLAMA_KV_STREAM_SELECT", "4", 1);
+    {
+        cache d(device, 3, 48, 9);
+        for (int i = 0; i < 40; ++i) {
+            d.who = i < 20 ? 1 : 2;
+            d.ubatch(256, true, all_visible);
+        }
+        const auto skips = [&](uint8_t who) {
+            d.who = who;
+            d.ubatch(1, true, all_visible);
+            return d.n_skipped > 0;
+        };
+        assert(!skips(2) && skips(2) && skips(2));
+        assert(!skips(1) && skips(1) && skips(1));
+        assert(!skips(3) && skips(3) && skips(1) && skips(2));
+    }
+    unsetenv("LLAMA_KV_STREAM_SELECT");
+    printf("  idle conversations: ok\n");
+}
+
 static void test_budget(fake_device & device) {
     g_paged_prefill = true;
     cache c(device, 4, 24, 9);
@@ -542,6 +642,7 @@ int main(int argc, char ** argv) {
         test_budget(device);
         test_split(device);
         test_select(device);
+        test_idle(device);
     }
     if (argc > 1 && only == 0) {
         printf("all ok\n");
@@ -550,7 +651,7 @@ int main(int argc, char ** argv) {
     for (uint32_t seed = only ? only : 1; seed <= (only ? std::min(only, 6u) : 6u); ++seed) {
         g_max_delay_us = seed % 3 == 0 ? 400 : seed % 3 == 1 ? 0 : 40;
         for (bool paged : { true, false }) {
-            test_random(device, seed, paged, 400, true);
+            test_random(device, seed, paged, 400, true, seed % 2 == 0);
         }
     }
     // the same with page selection
@@ -559,7 +660,7 @@ int main(int argc, char ** argv) {
     for (uint32_t seed = only ? std::max(only, 11u) : 11; seed <= (only ? only : 14u); ++seed) {
         g_max_delay_us = seed % 2 ? 40 : 0;
         for (bool paged : { true, false }) {
-            test_random(device, seed, paged, 400, true);
+            test_random(device, seed, paged, 400, true, seed % 2 == 0);
         }
     }
     printf("all ok\n");
