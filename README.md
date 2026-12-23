@@ -26,7 +26,8 @@ and not tested on a GPU yet.
 | Branch | What it adds | State |
 |---|---|---|
 | `main` | KV streaming | see the README there |
-| `page-selection` (this one) | KV streaming on r604, and reading only the pages that matter between full reads (approximate, off by default) | page logic tested without a GPU; not run on a GPU yet |
+| `idle-pages` (this one) | `page-selection`, and the pages of idle conversations are not streamed | page logic tested without a GPU; not run on a GPU yet |
+| `page-selection` | KV streaming on r604, and reading only the pages that matter between full reads (approximate, off by default) | page logic tested without a GPU; not run on a GPU yet |
 | `qwen4` | KV streaming for Qwen4 | builds; not tested on this release |
 | `quest` | decode reads a chosen part of the cache (Quest, approximate); not connected to KV streaming yet | builds; not tested on this release |
 | `bonsai-q2` | faster prompt reading for Q2_0 models through hipBLASLt, opt-in | builds; not tested on this release |
