@@ -11,6 +11,17 @@ static void ggml_compute_forward_flash_attn_ext_prec(const ggml_compute_params *
 // writes the LSE (ggml_flash_attn_ext_lse). The output accumulates in f32 for every V type.
 #define GGML_FA_GQA_MAX_NQ 64 // query vectors (query rows x query heads per KV head) a work item handles
 
+#if defined(__AVX2__) && defined(__FMA__)
+// exp of 8 floats. vec.h has only the 16-wide ggml_v_expf when AVX-512 is on, so widen with zeros there.
+static inline __m256 ggml_fa_expf_8(__m256 x) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    return _mm512_castps512_ps256(ggml_v_expf(_mm512_zextps256_ps512(x)));
+#else
+    return ggml_v_expf(x);
+#endif
+}
+#endif
+
 #if defined(__AVX2__)
 #include <immintrin.h>
 
@@ -526,8 +537,8 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
                         M[j]  = bm;
                     }
                     const __m256 mj = _mm256_set1_ps(M[j]);
-                    const __m256 e0 = ggml_v_expf(_mm256_sub_ps(p0, mj)); // -inf (masked) gives 0
-                    const __m256 e1 = ggml_v_expf(_mm256_sub_ps(p1, mj));
+                    const __m256 e0 = ggml_fa_expf_8(_mm256_sub_ps(p0, mj)); // -inf (masked) gives 0
+                    const __m256 e1 = ggml_fa_expf_8(_mm256_sub_ps(p1, mj));
                     _mm256_storeu_ps(&P[j][0], e0);
                     _mm256_storeu_ps(&P[j][8], e1);
                     Sv[j] = _mm256_add_ps(Sv[j], _mm256_add_ps(e0, e1));
@@ -633,7 +644,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
                 // 8 rows at a time (ggml_v_expf flushes -inf, a masked row, to 0)
                 const __m256 mj = _mm256_set1_ps(M[j]);
                 for (; t + 8 <= nt; t += 8) {
-                    const __m256 pv = ggml_v_expf(_mm256_sub_ps(_mm256_loadu_ps(&P[j][t]), mj));
+                    const __m256 pv = ggml_fa_expf_8(_mm256_sub_ps(_mm256_loadu_ps(&P[j][t]), mj));
                     _mm256_storeu_ps(&P[j][t], pv);
                     S[j] += ggml_fa_gqa_hsum_8(pv);
                 }
