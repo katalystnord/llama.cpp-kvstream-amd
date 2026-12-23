@@ -7,7 +7,7 @@ new release and `main` is replaced; the previous version stays available as a ta
 
 - Results and project page: <https://katalystnord.github.io/llama.cpp-kvstream/>
 - The NVIDIA version: [llama.cpp-kvstream-nvidia](https://github.com/katalystnord/llama.cpp-kvstream-nvidia)
-- The version those results were measured on: tag `v1-2026-12-11`. The code on `main` has not been benchmarked yet.
+- The version those results were measured on: tag `v1-2026-12-11`. The newer code has not been benchmarked yet.
 
 ## Use
 
@@ -25,7 +25,8 @@ and not tested on a GPU yet.
 
 | Branch | What it adds | State |
 |---|---|---|
-| `main` | KV streaming on r604 | tested on one RX 9070 16 GB |
+| `main` | KV streaming | see the README there |
+| `page-selection` (this one) | KV streaming on r604, and reading only the pages that matter between full reads (approximate, off by default) | page logic tested without a GPU; not run on a GPU yet |
 | `qwen4` | KV streaming for Qwen4 | builds; not tested on this release |
 | `quest` | decode reads a chosen part of the cache (Quest, approximate); not connected to KV streaming yet | builds; not tested on this release |
 | `bonsai-q2` | faster prompt reading for Q2_0 models through hipBLASLt, opt-in | builds; not tested on this release |
