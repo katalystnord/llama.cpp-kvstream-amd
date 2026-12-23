@@ -45,6 +45,9 @@ endif()
 
 find_package(hip     REQUIRED)
 find_package(hipblas REQUIRED)
+# Optional: the opt-in RDNA4 Q2_0 prefill route (../ggml-cuda/mul_mat_q2_0_hipblaslt.cu, from PrismML PR #116) uses
+# hipBLASLt; without it the route compiles to stubs.
+find_package(hipblaslt QUIET)
 find_package(rocblas REQUIRED)
 
 if (GGML_HIP_RCCL)
@@ -264,6 +267,14 @@ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hip
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(hsa-runtime64 REQUIRED)
     target_link_libraries(ggml-hip PRIVATE hsa-runtime64::hsa-runtime64)
+endif()
+
+if (hipblaslt_FOUND)
+    message(STATUS "hipBLASLt found: opt-in RDNA4 Q2_0 hipBLASLt prefill route enabled (GGML_HIP_Q2_0_HIPBLASLT_PREFILL)")
+    target_link_libraries(ggml-hip PRIVATE roc::hipblaslt)
+else()
+    message(STATUS "hipBLASLt not found: RDNA4 Q2_0 hipBLASLt prefill route disabled")
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_NO_HIPBLASLT)
 endif()
 
 # ---- CROSS-ARCHITECTURE COLLECTIVE MODULE (issue #453, TODO #456; wip/mixed-ce-allreduce sec 14) ------------

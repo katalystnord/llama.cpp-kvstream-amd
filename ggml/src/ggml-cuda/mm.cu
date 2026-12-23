@@ -15,6 +15,7 @@
 #include "moe-expert-cache.h"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
+#include "mul_mat_q2_0_hipblaslt.cuh"
 #include "mm-small-k.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -833,6 +834,14 @@ bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor *
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }
 
+// Opt-in RDNA4 prefill route (GGML_HIP_Q2_0_HIPBLASLT_PREFILL, ported from PrismML PR #116): Q2_0 matmuls with more
+// than GGML_HIP_Q2_0_HIPBLASLT_MTHRESH (default 384) columns go through hipBLASLt int8 (or fp8) GEMM. Off by default;
+// non-HIP builds and builds without hipBLASLt compile the route to stubs that always decline.
+static bool ggml_cuda_mul_mat_use_q2_0_hipblaslt(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool enabled = getenv("GGML_HIP_Q2_0_HIPBLASLT_PREFILL") != nullptr;
+    return enabled && ggml_cuda_q2_0_hipblaslt_prefill_supports(src0, src1, dst);
+}
+
 // True iff ggml_cuda_mul_mat() below would run this MUL_MAT through ggml_cuda_mul_mat_q: the same
 // predicate chain in the same order.  Keep the two in sync.
 bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -843,6 +852,9 @@ bool ggml_cuda_mul_mat_takes_mmq(ggml_backend_cuda_context & ctx, const ggml_ten
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
+    }
+    if (ggml_cuda_mul_mat_use_q2_0_hipblaslt(src0, src1, dst)) {
+        return false; // the opt-in hipBLASLt route, not mmq (so no SWIGLU-mmq fusion for it)
     }
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
@@ -1149,6 +1161,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         MMB_T(ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst), 6);
         return false;
+    }
+
+    if (ggml_cuda_mul_mat_use_q2_0_hipblaslt(src0, src1, dst) && ggml_cuda_op_mul_mat_q2_0_hipblaslt(ctx, src0, src1, dst)) {
+        return false; // no weight scale to fold; a declined route (no algo, too little free VRAM) falls through
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;

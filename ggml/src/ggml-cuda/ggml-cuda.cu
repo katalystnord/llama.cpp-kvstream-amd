@@ -48,6 +48,7 @@
 #include "ggml-cuda/kv-pool.cuh"
 #include "ggml-cuda/indexer-score.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/hipblaslt_wcache.cuh"
 #include "ggml-cuda/gdn-conv.cuh"
 #include "ggml-cuda/gdn-conv-store.cuh"
 #include "ggml-cuda/ple-conv.cuh"
@@ -2490,6 +2491,8 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     ggml_cuda_async_input_drain(ctx->device);   // a queued upload into this buffer must not run after it is freed
     ggml_cuda_mmb_fp8_invalidate_buffer(buffer, ctx->device, ctx->dev_ptr, buffer->size);
+    // the same for the opt-in hipBLASLt Q2_0 route's converted weights (see hipblaslt_wcache.cuh)
+    ggml_hipblaslt_wcache_invalidate(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
