@@ -58,8 +58,8 @@
 // time every page was read. That full read is the first such ubatch and then every LLAMA_KV_STREAM_SELECT_EVERY-th
 // (default 16), and the attention itself measures the weights (ggml_flash_attn_ext_set_kv_stream, SELECT). The other
 // pages are not attended in between, so a page that becomes important is missed until the next full read. Longer drafts
-// read every page but are not measured. Prefill, a jump back in the cache, a resize or a state restore makes the next one
-// a full read. Not combined with split attention. The log reports how much of each full read's attention the pages
+// read every page but are not measured. Prefill, a jump back in the cache, another conversation, a resize or a state restore
+// makes the next one a full read. Not combined with split attention. The log reports how much of each full read's attention the pages
 // chosen before it held.
 //
 // Stalls: every wait of the copy queue is bounded (LLAMA_KV_STREAM_TIMEOUT seconds, default 30) and aborts with the queue
@@ -139,7 +139,10 @@ public:
 
     // before a ubatch writes `cells`, with [0, n_kv) attended: place the pages, and queue the copies of the streamed ones
     // visible(page): every query token of the ubatch may attend every cell of the page (split attention has no mask)
-    void prepare(const std::vector<uint32_t> & cells, uint32_t n_kv, const std::function<bool(uint32_t page)> & visible);
+    // used(page): some query token may attend some cell of the page. The others (idle conversations, empty cells) are
+    // masked: they do not stream, and they are the first to leave the pool
+    void prepare(const std::vector<uint32_t> & cells, uint32_t n_kv, const std::function<bool(uint32_t page)> & visible,
+            const std::function<bool(uint32_t page)> & used);
 
     // the graph of the last prepare() failed or was never computed, and the backend is idle: release what the copy and
     // split threads wait for
@@ -157,6 +160,7 @@ public:
     // the kv-stream input (ggml_flash_attn_ext_set_kv_stream): I32 [max(n_pages, 3), 1 + n_layer]; row 0 the step tags
     // (the copy tag, the split tag, the selection tag), row 1 + ikv layer ikv's page table: n_pages = n_kv/page_size - split_pages()
     // entries from the first page after the CPU's, slots of resident pages, -1 - ring index of streamed ones,
+    // a written page's slot for pages that are masked for the whole ubatch,
     // GGML_FA_PAGE_SKIP for those the layer does not attend
     void set_input(ggml_tensor * dst, uint32_t n_kv) const;
 
@@ -292,6 +296,9 @@ private:
     std::vector<int32_t> page_slot; // [n_pages] pool slot, -1 if not resident
     std::vector<int32_t> slot_page; // [n_slots] page, -1 if free
     std::vector<int32_t> page_ring; // [n_pages] ring index of a streamed page in the current ubatch, -1 otherwise
+    std::vector<uint8_t> page_idle; // [n_pages] attended, but masked for the whole ubatch, and not resident
+    int32_t              idle_slot = -1; // what the page table holds for them: the slot of a page the ubatch writes
+    static constexpr uint32_t max_swaps = 4; // resident pages replaced per ubatch because they became idle
     std::vector<uint8_t> dirty;     // resident page written since it was loaded
     std::vector<uint8_t> saved;     // the host store holds the page
 
@@ -395,6 +402,8 @@ private:
     std::shared_ptr<const layer_runs> sel_copies; // the chosen pages, null: to be chosen
     uint64_t              sel_layout  = 0;        // what they were chosen for
     uint32_t              sel_n_att   = 0;
+    std::vector<uint8_t>  sel_idle;
+    std::vector<uint8_t>  sel_known;              // [n_pages] the last full read attended the page
     uint64_t              sel_n_full  = 0;        // statistics: full reads, skipping ubatches
     uint64_t              sel_n_part  = 0;
     uint64_t              sel_n_held  = 0;        // share of a full read's attention on the pages used before it

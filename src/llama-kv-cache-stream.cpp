@@ -260,6 +260,21 @@ void llama_kv_cache::kv_stream_prepare(const slot_info & sinfo, uint32_t n_kv, c
             }
         }
         return c1 == c0 + llama_kv_stream::page_size;
+    }, [&](uint32_t page) {
+        // the mask hides the cells of other sequences (and later positions, which are not worth a look)
+        const uint32_t c0 = page*llama_kv_stream::page_size;
+        const uint32_t c1 = std::min(c0 + llama_kv_stream::page_size, cells.size());
+        for (uint32_t c = c0; c < c1; ++c) {
+            if (cells.is_empty(c)) {
+                continue;
+            }
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                if (cells.seq_has(c, ubatch.seq_id_unq[s])) {
+                    return true;
+                }
+            }
+        }
+        return false;
     });
 }
 

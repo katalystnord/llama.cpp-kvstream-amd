@@ -81,6 +81,7 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
     page_slot.assign(n_pages, -1);
     slot_page.assign(n_slots, -1);
     page_ring.assign(n_pages, -1);
+    page_idle.assign(n_pages, 0);
     dirty.assign(n_pages, 0);
     saved.assign(n_pages, 0);
 
@@ -465,7 +466,7 @@ void llama_kv_stream::evict(uint32_t page) {
 }
 
 void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv,
-        const std::function<bool(uint32_t page)> & visible) {
+        const std::function<bool(uint32_t page)> & visible, const std::function<bool(uint32_t page)> & used) {
     GGML_ASSERT(n_kv % page_size == 0);
 
     n_prepared++;
@@ -476,6 +477,13 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     std::vector<uint8_t> written(n_pages, 0);
     for (uint32_t c : cells) {
         written[c/page_size] = 1;
+    }
+
+    // a gather attends every column of its contiguous copy: there masked pages have to hold real rows as well
+    const bool table_read = cells.size() <= decode_max_tokens || prefill_paged;
+    std::vector<uint8_t> needed(n_pages, 0);
+    for (uint32_t p = 0; p < n_att; ++p) {
+        needed[p] = written[p] || !table_read || used(p);
     }
 
     if (debug_rotate) {
@@ -500,17 +508,29 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
             return free_slot;
         };
 
-        // the written pages are resident: evict the oldest other page if there is no free slot
+        // the page to give up for another one: the oldest that the ubatch does not need, else the oldest (n_pages: none)
+        auto find_victim = [&](bool idle_only) {
+            uint32_t oldest = n_pages;
+            for (uint32_t p = 0; p < n_pages; ++p) {
+                if (page_slot[p] < 0 || written[p]) {
+                    continue;
+                }
+                if (!needed[p]) {
+                    return p;
+                }
+                oldest = std::min(oldest, p);
+            }
+            return idle_only ? n_pages : oldest;
+        };
+
+        // the written pages are resident: evict another page if there is no free slot
         for (uint32_t p = 0; p < n_pages; ++p) {
             if (!written[p] || page_slot[p] >= 0) {
                 continue;
             }
             uint32_t slot = next_free();
             if (slot == n_slots) {
-                uint32_t victim = 0;
-                while (victim < n_pages && (page_slot[victim] < 0 || written[victim])) {
-                    victim++;
-                }
+                const uint32_t victim = find_victim(false);
                 GGML_ASSERT(victim < n_pages && "llama_kv_stream: the pool is smaller than a ubatch");
                 slot = page_slot[victim];
                 evict(victim);
@@ -518,11 +538,24 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
             assign(p, slot);
         }
 
-        // free slots take the newest attended pages
-        for (uint32_t p = n_att; p-- > 0 && next_free() < n_slots; ) {
-            if (page_slot[p] < 0) {
-                assign(p, next_free());
+        // free slots take the newest attended pages, and then the slots of idle pages do, a few per ubatch: loading a
+        // page costs as much as streaming it once
+        uint32_t n_swaps = 0;
+        for (uint32_t p = n_att; p-- > 0; ) {
+            if (page_slot[p] >= 0 || !needed[p]) {
+                continue;
             }
+            uint32_t slot = next_free();
+            if (slot == n_slots) {
+                const uint32_t victim = n_swaps < max_swaps ? find_victim(true) : n_pages;
+                if (victim == n_pages) {
+                    break;
+                }
+                slot = page_slot[victim];
+                evict(victim);
+                n_swaps++;
+            }
+            assign(p, slot);
         }
     }
 
@@ -531,7 +564,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     }
 
     // the attended pages that are not resident stream: packed for the decode kernel, in place for a gather
-    const bool decode = cells.size() <= decode_max_tokens || prefill_paged;
+    const bool decode = table_read;
 
     // a gather's graph writes the resident pages into the slots without waiting for the copy engine: a prefetch still
     // on its way there would land on top of them
@@ -542,6 +575,12 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     std::fill(page_ring.begin(), page_ring.end(), -1);
     n_streamed = 0;
 
+    // masked pages that are not resident: the table points at rows that exist, and the mask hides them
+    idle_slot = page_slot[cells[0]/page_size];
+    for (uint32_t p = 0; p < n_pages; ++p) {
+        page_idle[p] = p < n_att && !needed[p] && page_slot[p] < 0;
+    }
+
     // split attention: the CPU takes its share of the pages that would stream, the oldest ones, while they form one
     // block from the first page (the oldest pages are the first to leave the pool, so they usually do). It attends them
     // without a mask, so only pages whose every cell each query token may see
@@ -550,7 +589,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         const bool decode_ub = cells.size() <= decode_max_tokens;
         uint32_t n_out = 0;
         for (uint32_t p = 0; p < n_att; ++p) {
-            n_out += page_slot[p] < 0;
+            n_out += page_slot[p] < 0 && !page_idle[p];
         }
         const float share = tuner.on ? split_tune(n_out, decode_ub, *std::min_element(cells.begin(), cells.end())) : split_frac;
         if (decode_ub) {
@@ -565,14 +604,21 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     if (sel_shared) {
         uint32_t n_out = 0;
         for (uint32_t p = 0; p < n_att; ++p) {
-            n_out += page_slot[p] < 0;
+            const bool out = page_slot[p] < 0 && !page_idle[p];
+            n_out += out;
+            if (out && sel_valid && !sel_known[p]) {
+                sel_reset(); // nothing was measured for the page: another conversation's, or a new one
+            }
         }
         sel_partial = sel_step(cells.size(), *std::min_element(cells.begin(), cells.end()), n_out);
+        if (sel_active && !sel_partial) {
+            sel_known = needed;
+        }
     }
 
     std::vector<run> copies;
     for (uint32_t p = 0; p < n_att; ++p) {
-        if (page_slot[p] >= 0) {
+        if (page_slot[p] >= 0 || page_idle[p]) {
             continue;
         }
         if (!saved[p]) {
@@ -603,9 +649,13 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
 
     run_list.clear();
     for (uint32_t p = 0; p < n_att && !sel_partial; ++p) { // the runs are for prefill
+        if (page_idle[p]) {
+            continue; // not attended at all
+        }
         const int32_t pool = page_slot[p] >= 0;
         const int32_t pos  = pool ? page_slot[p] : page_ring[p];
-        if (!run_list.empty() && run_list.back().pool == pool && run_list.back().pos + run_list.back().n == pos) {
+        if (!run_list.empty() && run_list.back().pool == pool && run_list.back().pos + run_list.back().n == pos &&
+            run_list.back().page + run_list.back().n == (int32_t) p) {
             run_list.back().n++;
         } else {
             run_list.push_back({ (int32_t) p, pos, 1, pool });
@@ -716,15 +766,16 @@ bool llama_kv_stream::sel_step(uint32_t n_tokens, uint32_t cell0, uint32_t n_out
 }
 
 void llama_kv_stream::sel_choose(uint32_t n_att) {
-    if (sel_copies && sel_layout == layout_id && sel_n_att == n_att) {
+    if (sel_copies && sel_layout == layout_id && sel_n_att == n_att && sel_idle == page_idle) {
         return;
     }
     sel_layout = layout_id;
     sel_n_att  = n_att;
+    sel_idle   = page_idle;
 
     std::vector<uint32_t> out;
     for (uint32_t p = 0; p < n_att; ++p) {
-        if (page_slot[p] < 0) {
+        if (page_slot[p] < 0 && !page_idle[p]) {
             out.push_back(p);
         }
     }
@@ -1233,8 +1284,8 @@ void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
             continue;
         }
         const int64_t p = i + n_split;
-        GGML_ASSERT(page_slot[p] >= 0 || page_ring[p] >= 0 || sel_partial);
-        table[i] = page_slot[p] >= 0 ? page_slot[p] : -1 - page_ring[p];
+        GGML_ASSERT(page_slot[p] >= 0 || page_ring[p] >= 0 || page_idle[p] || sel_partial);
+        table[i] = page_slot[p] >= 0 ? page_slot[p] : page_idle[p] ? idle_slot : -1 - page_ring[p];
     }
     for (int64_t l = 2; l < dst->ne[1]; ++l) {
         std::copy(table, table + nc, data + l*nc);
@@ -1285,6 +1336,7 @@ void llama_kv_stream::clear() {
     page_slot.assign(n_pages, -1);
     slot_page.assign(n_slots, -1);
     page_ring.assign(n_pages, -1);
+    page_idle.assign(n_pages, 0);
     dirty.assign(n_pages, 0);
     saved.assign(n_pages, 0);
     n_streamed = 0;
@@ -1302,6 +1354,7 @@ void llama_kv_stream::release_pool() {
         ggml_backend_synchronize(backend);
     }
     page_ring.assign(n_pages, -1);
+    page_idle.assign(n_pages, 0);
     n_streamed = 0;
     // the graphs reserved before the next ubatch count the measurement's scratch
     sel_reset();
