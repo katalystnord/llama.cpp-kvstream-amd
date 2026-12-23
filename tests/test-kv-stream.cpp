@@ -1,0 +1,437 @@
+// The page logic of --kv-stream (src/llama-kv-stream.cpp) without a GPU: the CPU stands in for the device, a copy engine
+// with random delays for the DMA queue, and a function that reads every attended row the way the attention does for the
+// graph. Random writes, trims, clears, pool resizes, state round trips and failed graphs run against a flat copy of the
+// cache, for backends that read prefill pages in place and for backends that need gathers.
+#include "llama-kv-stream.h"
+
+#include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
+#include "ggml-impl.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+
+#undef NDEBUG
+#include <cassert>
+
+//
+// the device: the CPU's, with a copy engine
+//
+
+static bool g_paged_prefill = true; // the attention takes paged K/V for prefill ubatches
+static int  g_max_delay_us  = 0;    // of one copy
+
+struct ggml_backend_copy_engine {
+    struct copy { void * dst; const void * src; size_t size; int event; };
+
+    std::vector<std::atomic<uint32_t>> events;
+    std::vector<std::vector<uint64_t>> shared;
+    std::deque<copy>        queue;
+    std::mutex              mtx;
+    std::condition_variable cv;
+    bool                    stop = false;
+    std::thread             worker;
+
+    explicit ggml_backend_copy_engine(int n_events) : events(n_events) {
+        for (auto & e : events) {
+            e = 1;
+        }
+        worker = std::thread([this]() {
+            std::minstd_rand rng(1);
+            for (;;) {
+                copy c;
+                {
+                    std::unique_lock<std::mutex> lock(mtx);
+                    cv.wait(lock, [&]() { return stop || !queue.empty(); });
+                    if (queue.empty()) {
+                        return;
+                    }
+                    c = queue.front();
+                    queue.pop_front();
+                }
+                if (c.event >= 0) {
+                    events[c.event].store(1, std::memory_order_release);
+                    continue;
+                }
+                if (g_max_delay_us > 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(rng() % g_max_delay_us));
+                }
+                memcpy(c.dst, c.src, c.size);
+            }
+        });
+    }
+
+    void push(copy c) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            queue.push_back(c);
+        }
+        cv.notify_all();
+    }
+};
+
+static const ggml_backend_copy_engine_i g_engine = {
+    /* .init           = */ [](ggml_backend_dev_t, int n_events) { return new ggml_backend_copy_engine(n_events); },
+    /* .free           = */ [](ggml_backend_copy_engine_t ce) {
+        {
+            std::lock_guard<std::mutex> lock(ce->mtx);
+            ce->stop = true;
+        }
+        ce->cv.notify_all();
+        ce->worker.join();
+        delete ce;
+    },
+    /* .alloc_shared   = */ [](ggml_backend_copy_engine_t ce, size_t size) -> void * {
+        ce->shared.emplace_back(size/sizeof(uint64_t) + 1, 0);
+        return ce->shared.back().data();
+    },
+    /* .copy_to_device = */ [](ggml_backend_copy_engine_t ce, void * dst, const void * src, size_t size) { ce->push({ dst, src, size, -1 }); },
+    /* .record         = */ [](ggml_backend_copy_engine_t ce, int i) {
+        ce->events[i].store(0, std::memory_order_release);
+        ce->push({ nullptr, nullptr, 0, i });
+    },
+    /* .done           = */ [](ggml_backend_copy_engine_t ce, int i) { return ce->events[i].load(std::memory_order_acquire) == 1; },
+    /* .copy_to_host   = */ [](ggml_backend_t, void * dst, const void * src, size_t size) {
+        memcpy(dst, src, size);
+        return true;
+    },
+};
+
+struct fake_device {
+    ggml_backend_dev_t    cpu     = ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0); // opens no GPU
+    ggml_backend_t        cpu_be  = ggml_backend_dev_init(cpu, nullptr);
+    ggml_backend_reg      reg     = *ggml_backend_dev_backend_reg(cpu);
+    ggml_backend_device   dev     = *cpu;
+    ggml_backend          backend = *cpu_be;
+
+    fake_device() {
+        reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+            static const auto get = []() -> const ggml_backend_copy_engine_i * { return &g_engine; };
+            static const ggml_backend_copy_engine_get_iface_t fn = get;
+            return strcmp(name, "ggml_backend_copy_engine") == 0 ? (void *) fn : nullptr;
+        };
+        dev.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+            return op->op != GGML_OP_FLASH_ATTN_EXT || g_paged_prefill || op->src[0]->ne[1] <= llama_kv_stream::decode_max_tokens;
+        };
+        // moves on the backend's stream are synchronous here, so an event has always happened
+        dev.iface.event_new         = [](ggml_backend_dev_t dev) { return new ggml_backend_event { dev, nullptr }; };
+        dev.iface.event_free        = [](ggml_backend_dev_t, ggml_backend_event_t event) { delete event; };
+        dev.iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {};
+        backend.iface.event_record  = [](ggml_backend_t, ggml_backend_event_t) {};
+        dev.reg        = &reg;
+        backend.device = &dev;
+    }
+    ~fake_device() { ggml_backend_free(cpu_be); }
+};
+
+//
+// the cache: layers of a pool, and a flat reference
+//
+
+static constexpr int64_t  n_embd  = 512; // two KV heads
+static constexpr uint32_t page    = llama_kv_stream::page_size;
+
+struct cache {
+    fake_device & device;
+    const uint32_t n_layer, n_pages;
+
+    ggml_context_ptr                    ctx;
+    ggml_backend_buffer_ptr             buf;
+    std::vector<llama_kv_stream::layer> layers;
+    std::unique_ptr<llama_kv_stream>    stream;
+
+    std::vector<uint32_t> version; // [cell] of the row the cell holds, 0: never written
+    uint32_t n_used = 0;
+    uint32_t n_ver  = 0;
+
+    cache(fake_device & device, uint32_t n_layer, uint32_t n_pages, uint32_t n_slots) :
+            device(device), n_layer(n_layer), n_pages(n_pages), version(n_pages*page, 0) {
+        ggml_init_params params = { 2*n_layer*ggml_tensor_overhead(), nullptr, true };
+        ctx.reset(ggml_init(params));
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            // the pool's tensors have room for every page; a resize only changes their shape
+            layers.push_back({ ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, n_embd, n_pages*page),
+                               ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, n_embd, n_pages*page) });
+        }
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(&device.dev)));
+        assert(buf);
+        shape(n_slots);
+        stream = std::make_unique<llama_kv_stream>(layers, n_slots, 0, n_pages*page, &device.dev, false);
+        stream->set_backend(&device.backend, 4);
+        assert(stream->paged_prefill() == g_paged_prefill);
+    }
+
+    void shape(uint32_t n_slots) {
+        ggml_backend_buffer_clear(buf.get(), 0xee);
+        for (auto & l : layers) {
+            for (ggml_tensor * t : { l.k, l.v }) {
+                t->ne[1] = (int64_t) n_slots*page;
+                t->nb[2] = t->nb[3] = t->nb[1]*t->ne[1];
+            }
+        }
+    }
+
+    void resize(uint32_t n_slots) {
+        stream->release_pool();
+        shape(n_slots);
+        stream->set_pool(n_slots);
+    }
+
+    // a row's bytes: finite q8_0/q4_0 blocks that tell layer, K or V, cell and version apart
+    static void fill(ggml_tensor * t, uint32_t il, bool is_v, uint32_t cell, uint32_t ver, char * out) {
+        const size_t bs = ggml_type_size(t->type);
+        for (size_t b = 0; b < t->nb[1]/bs; ++b) {
+            const ggml_fp16_t one = ggml_fp32_to_fp16(1.0f/128);
+            memcpy(out + b*bs, &one, sizeof(one));
+            const uint32_t id[4] = { il*2 + is_v + 1, cell, ver, (uint32_t) b };
+            memcpy(out + b*bs + sizeof(one), id, sizeof(id));
+            memset(out + b*bs + sizeof(one) + sizeof(id), 0x11, bs - sizeof(one) - sizeof(id));
+        }
+    }
+
+    bool same(uint32_t il, bool is_v, uint32_t cell, const char * got) const {
+        ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
+        std::vector<char> want(t->nb[1], 0);
+        if (version[cell]) {
+            fill(t, il, is_v, cell, version[cell], want.data());
+        }
+        return memcmp(want.data(), got, want.size()) == 0;
+    }
+
+    template <typename F> static void wait(F cond) {
+        const int64_t t0 = ggml_time_us();
+        while (!cond()) {
+            std::this_thread::yield();
+            assert(ggml_time_us() - t0 < 10*1000*1000);
+        }
+    }
+
+    static uint32_t load(const uint32_t * p) { return reinterpret_cast<const std::atomic<uint32_t> *>(p)->load(std::memory_order_acquire); }
+    static void store(uint32_t * p, uint32_t v) { reinterpret_cast<std::atomic<uint32_t> *>(p)->store(v, std::memory_order_release); }
+
+    // what the graph of the prepared ubatch does: layer by layer, store the new rows, then read every attended one
+    void graph(const std::vector<uint32_t> & cells, uint32_t n_kv) {
+        const bool gather = cells.size() > llama_kv_stream::decode_max_tokens && !stream->paged_prefill();
+
+        const int64_t nc = std::max<int64_t>(n_kv/page - stream->split_pages(), 2);
+        ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ictx { ggml_init(params) };
+        ggml_tensor * input = ggml_new_tensor_2d(ictx.get(), GGML_TYPE_I32, nc, 1 + n_layer);
+        ggml_backend_buffer_ptr ibuf { ggml_backend_alloc_ctx_tensors_from_buft(ictx.get(), ggml_backend_cpu_buffer_type()) };
+        const int32_t * table = nullptr;
+        uint32_t tag = 0, split_tag = 0;
+        if (!gather) {
+            stream->set_input(input, n_kv);
+            tag       = ((int32_t *) input->data)[0];
+            split_tag = ((int32_t *) input->data)[1];
+        } else {
+            tag = ((const uint32_t *) stream->ready(0))[0]; // read below, once the layer is published
+        }
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (bool is_v : { false, true }) {
+                ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
+                for (uint32_t c : cells) {
+                    fill(t, il, is_v, c, version[c], (char *) t->data + stream->row(c)*t->nb[1]);
+                }
+            }
+
+            const ggml_fa_split * split = stream->split(il);
+            if (stream->split_pages() > 0) {
+                store(split->q_ready, split_tag);
+            }
+
+            if (gather) {
+                for (const auto & r : stream->runs(n_kv)) {
+                    for (bool is_v : { false, true }) {
+                        const ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
+                        const ggml_tensor * s = is_v ? stream->slot_v(il) : stream->slot_k(il);
+                        memcpy((char *) s->data + r.page*page*t->nb[1], (const char *) t->data + r.slot*page*t->nb[1], r.n*page*t->nb[1]);
+                    }
+                }
+            } else {
+                table = (const int32_t *) input->data + (1 + il)*nc;
+            }
+            if (stream->synced()) {
+                wait([&]() { return load(stream->ready(il)) >= n_tag; });
+                assert(gather || tag == n_tag);
+            }
+
+            for (uint32_t p = stream->split_pages(); p < n_kv/page; ++p) {
+                for (bool is_v : { false, true }) {
+                    const ggml_tensor * t = is_v ? layers[il].v : layers[il].k;
+                    const ggml_tensor * s = is_v ? stream->slot_v(il) : stream->slot_k(il);
+                    const char * base;
+                    if (gather) {
+                        base = (const char *) s->data + p*page*t->nb[1];
+                    } else {
+                        const int32_t e = table[p - stream->split_pages()];
+                        base = e >= 0 ? (const char *) t->data + e*page*t->nb[1] : (const char *) s->data + (-1 - e)*page*t->nb[1];
+                    }
+                    for (uint32_t c = p*page; c < std::min((p + 1)*page, n_used); ++c) {
+                        if (!same(il, is_v, c, base + (c % page)*t->nb[1])) {
+                            fprintf(stderr, "layer %u %s cell %u: wrong row (%u tokens, %s)\n", il, is_v ? "V" : "K", c,
+                                    (uint32_t) cells.size(), gather ? "gather" : "paged");
+                            abort();
+                        }
+                    }
+                }
+            }
+            if (stream->split_pages() > 0) {
+                wait([&]() { return load(split->out_ready) >= split_tag; });
+            }
+            if (stream->synced()) {
+                store(stream->consumed(il), n_tag);
+            }
+        }
+    }
+
+    uint32_t n_tag = 0; // ubatches that streamed, as the stream counts them
+
+    // write n tokens after the used cells; run = false: the graph fails and its cells are removed again
+    void ubatch(uint32_t n, bool run, const std::function<bool(uint32_t)> & visible) {
+        std::vector<uint32_t> cells(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            cells[i] = n_used + i;
+        }
+        const uint32_t n_kv = GGML_PAD(n_used + n, page);
+        stream->prepare(cells, n_kv, visible);
+        n_tag += stream->synced();
+        if (!run) {
+            stream->cancel();
+            return;
+        }
+        for (uint32_t c : cells) {
+            version[c] = ++n_ver;
+        }
+        n_used += n;
+        graph(cells, n_kv);
+    }
+};
+
+static bool all_visible(uint32_t) { return true; }
+
+static void test_random(fake_device & device, uint32_t seed, bool paged, int n_steps, bool resizes) {
+    g_paged_prefill = paged;
+    std::mt19937 rng(seed);
+    cache c(device, 5, 24, 9);
+
+    for (int i = 0; i < n_steps; ++i) {
+        while (c.n_used < 12*page) {
+            c.ubatch(512, true, all_visible); // deep enough for pages to stream
+        }
+        const uint32_t room = c.n_pages*page - c.n_used;
+        const uint32_t what = rng() % 100;
+        if (what < 60) {
+            const uint32_t n = 1 + rng() % 6;
+            if (n <= room) c.ubatch(n, true, all_visible);
+        } else if (what < 80) {
+            const uint32_t n = 100 + rng() % 412;
+            if (n <= room) c.ubatch(n, true, all_visible);
+        } else if (what < 86) {
+            // the failed ubatch's cells are free again; the rows it would have written keep what they had
+            const uint32_t n = rng() % 2 ? 3 : 300;
+            if (n <= room) c.ubatch(n, false, all_visible);
+        } else if (what < 93) {
+            c.n_used -= std::min<uint32_t>(c.n_used, rng() % (rng() % 8 ? 900 : 5000));
+        } else if (what < 94) {
+            c.stream->clear();
+            std::fill(c.version.begin(), c.version.end(), 0);
+            c.n_used = 0;
+        } else if (what < 97 && resizes) {
+            c.resize(4 + rng() % (rng() % 4 ? 8 : 20));
+        } else if (c.n_used > 0) {
+            // state: read some rows, write others
+            const uint32_t il = rng() % c.n_layer;
+            const uint32_t c0 = rng() % c.n_used;
+            const uint32_t c1 = c0 + 1 + rng() % std::min(c.n_used - c0, 700u);
+            for (bool is_v : { false, true }) {
+                const size_t row = (is_v ? c.layers[il].v : c.layers[il].k)->nb[1];
+                std::vector<char> rows((c1 - c0)*row);
+                c.stream->get_rows(il, is_v, c0, c1, rows.data());
+                for (uint32_t x = c0; x < c1; ++x) {
+                    assert(c.same(il, is_v, x, rows.data() + (x - c0)*row));
+                }
+            }
+            for (uint32_t x = c0; x < c1; ++x) {
+                c.version[x] = ++c.n_ver;
+            }
+            for (uint32_t l = 0; l < c.n_layer; ++l) {
+                for (bool is_v : { false, true }) {
+                    ggml_tensor * t = is_v ? c.layers[l].v : c.layers[l].k;
+                    std::vector<char> rows((c1 - c0)*t->nb[1]);
+                    for (uint32_t x = c0; x < c1; ++x) {
+                        cache::fill(t, l, is_v, x, c.version[x], rows.data() + (x - c0)*t->nb[1]);
+                    }
+                    c.stream->set_rows(l, is_v, c0, c1, rows.data());
+                }
+            }
+        }
+    }
+    printf("  seed %u, %s prefill: %d steps, %u ubatches streamed\n", seed, paged ? "paged" : "gathered", n_steps, c.n_tag);
+}
+
+// the CPU's part of split attention has no mask: it takes only pages every query token may see
+static void test_split(fake_device & device) {
+    g_paged_prefill = true;
+    setenv("LLAMA_KV_SPLIT", "0.5", 1);
+    setenv("LLAMA_KV_SPLIT_THREADS", "2", 1);
+    {
+        cache c(device, 3, 24, 9);
+        for (int i = 0; i < 11; ++i) {
+            c.ubatch(512, true, all_visible);
+        }
+        c.ubatch(1, true, all_visible); // 23 pages, 9 resident
+        assert(c.stream->split_pages() == 7);
+        c.ubatch(1, true, [](uint32_t p) { return p < 3; });
+        assert(c.stream->split_pages() == 3);
+        c.ubatch(1, true, [](uint32_t p) { return p != 0; });
+        assert(c.stream->split_pages() == 0);
+        c.ubatch(1, false, all_visible); // a graph that never hands over Q
+        c.ubatch(1, true, all_visible);
+        assert(c.stream->split_pages() == 7);
+    }
+    unsetenv("LLAMA_KV_SPLIT");
+    printf("  split attention: ok\n");
+}
+
+static void test_budget(fake_device & device) {
+    g_paged_prefill = true;
+    cache c(device, 4, 24, 9);
+    const auto ok = [&](uint32_t n_ubatch, size_t decode) {
+        try {
+            c.stream->check_budget(n_ubatch, decode);
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    assert(ok(512, 0));
+    assert(ok(1792, 0));   // 7 pages from any cell on touch 8, one to spare
+    assert(!ok(2048, 0));
+    const size_t page_pool = 4*page*(c.layers[0].k->nb[1] + c.layers[0].v->nb[1]);
+    const size_t need      = 8*page_pool + 16*c.stream->ring_page_size();
+    assert(ok(512, need));
+    assert(!ok(512, need - 1));
+    printf("  budgets: ok\n");
+}
+
+int main() {
+    setenv("LLAMA_KV_STREAM_TIMEOUT", "10", 1);
+    ggml_time_init();
+    fake_device device;
+
+    test_budget(device);
+    test_split(device);
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        g_max_delay_us = seed % 3 == 0 ? 400 : seed % 3 == 1 ? 0 : 40;
+        for (bool paged : { true, false }) {
+            test_random(device, seed, paged, 400, true);
+        }
+    }
+    printf("all ok\n");
+    return 0;
+}
