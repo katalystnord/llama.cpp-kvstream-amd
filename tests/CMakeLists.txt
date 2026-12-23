@@ -189,6 +189,7 @@ llama_build(test-qsa-multiseq-purity.cpp)
 llama_build_and_test(test-fusion-gate-beta-multiseq.cpp LINK ggml)
 llama_build_and_test(test-fa-causal.cpp LINK ggml LABEL "main behavior backend")
 llama_build_and_test(test-fa-gqa.cpp LINK ggml LABEL "main behavior backend")
+llama_build_and_test(test-fa-select.cpp LINK ggml LABEL "main behavior backend")
 llama_build_and_test(test-moe-cache-plan.cpp LABEL "main behavior")
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)

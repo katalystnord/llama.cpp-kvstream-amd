@@ -31,6 +31,7 @@ static constexpr int PD_GQA    = 6;                        // Qwen3.8 (24/4); GQ
 static constexpr int PD_CHUNK  = 64;
 static constexpr int PD_PAGE   = 256;
 static constexpr int PD_NWARPS = 8;
+static constexpr int PD_SKIP   = INT32_MIN;                // GGML_FA_PAGE_SKIP: a table entry of a page nobody attends
 static constexpr int PD_QK     = 32;                       // Q8_0 and Q4_0 block size
 static constexpr int PD_Q8_BLK = 34;                       // Q8_0 block bytes
 static constexpr int PD_Q4_BLK = 18;                       // Q4_0 block bytes
@@ -118,7 +119,9 @@ static __device__ __forceinline__ half2 pd_u4x2(const uint32_t n0, const uint32_
 // Rows are split into tiles of R along grid z (prefill: many query tokens); MT bounds the query tokens one tile spans.
 // DER: the derived kq mask instead of the f16 one (a separate instance, so that the others keep their registers)
 // KQ4: Q4_0 K (only instantiated with Q4_0 V, VQ8 = false) instead of Q8_0 K.
-template <int M_TILES, bool PAGED, int MT = 4, bool VQ8 = false, bool DER = false, bool KQ4 = false, int GQA = PD_GQA>
+// SEL: page selection (PAGED only): chunks of pages with a PD_SKIP entry are passed over, and each attended chunk's
+// log-sum-exp per row goes to W, [n_chunks][n_heads][n_tiles][R] (pd_page_weights makes page weights of them).
+template <int M_TILES, bool PAGED, int MT = 4, bool VQ8 = false, bool DER = false, bool KQ4 = false, int GQA = PD_GQA, bool SEL = false>
 #ifndef PD_MIN_WAVES_PER_SIMD
 #define PD_MIN_WAVES_PER_SIMD 6 // keeps every variant at <= 240 VGPRs: 3 blocks of 8 waves per WGP (P-3: the ring variant
                                  // otherwise reached 256 VGPRs, occupancy 5, and lost about 10%)
@@ -131,8 +134,9 @@ static __global__ void pd_partial(
         const char * __restrict__ mask, const int64_t mask_nb1, const int mask_col0,
         const int * __restrict__ cell_pos, const int * __restrict__ tok_lo, const int * __restrict__ tok_hi,
         const float scale, const int n_kv, const int nb, const int n_chunks, const int chunks_per_split,
-        float * __restrict__ O_part, float2 * __restrict__ ML_part) {
+        float * __restrict__ O_part, float2 * __restrict__ ML_part, float * __restrict__ W) {
 #if PD_RDNA4
+    static_assert(PAGED || !SEL, "only paged K/V has pages to select");
     constexpr int R   = M_TILES * 16;          // rows
     constexpr int TPR = PD_NWARPS * 32 / R;    // softmax threads per row
     constexpr int TOK = PD_CHUNK / TPR;        // tokens per softmax thread
@@ -162,6 +166,16 @@ static __global__ void pd_partial(
     const int split = blockIdx.x;
     const int c0 = split * chunks_per_split;
     const int c1 = min(n_chunks, c0 + chunks_per_split);
+    // the first chunk from c on that this block attends (c1: none)
+    auto attended = [&](int c) {
+        if constexpr (SEL) {
+            while (c < c1 && K.table[c * PD_CHUNK / PD_PAGE] == PD_SKIP) {
+                c = (c * PD_CHUNK / PD_PAGE + 1) * (PD_PAGE / PD_CHUNK);
+            }
+            c = min(c, c1);
+        }
+        return c;
+    };
     const int row0 = blockIdx.z * R;                    // first row of the tile
     const int tok0 = row0 / GQA;                     // its query token
     const int n_rows = min(R, nb * GQA - row0);      // valid rows of the tile
@@ -215,7 +229,7 @@ static __global__ void pd_partial(
         bool need = !PAGED;
         if (PAGED) {
             for (int p = c0 * PD_CHUNK / PD_PAGE; c0 < c1 && p <= ((c1 - 1) * PD_CHUNK) / PD_PAGE; ++p) {
-                need |= K.table[p] < 0;
+                need |= K.table[p] < 0 && (!SEL || K.table[p] != PD_SKIP);
             }
         }
         if (need) {
@@ -261,10 +275,11 @@ static __global__ void pd_partial(
         }
     };
 
-    if (c0 < c1) {
-        fetch(c0);
+    int c_next = attended(c0);
+    if (c_next < c1) {
+        fetch(c_next);
     }
-    for (int c = c0; c < c1; ++c) {
+    for (int c = c_next; c < c1; c = c_next) {
         // 1. registers -> LDS, then prefetch the next chunk.
 #pragma unroll
         for (int j = 0; j < K_LOADS; ++j) {
@@ -290,8 +305,9 @@ static __global__ void pd_partial(
             Ms[tid + j * PD_NWARPS * 32] = mreg[j];
         }
         __syncthreads();
-        if (c + 1 < c1) {
-            fetch(c + 1);
+        c_next = attended(c + 1);
+        if (c_next < c1) {
+            fetch(c_next);
         }
 
         // 2. S = Q K^T for this wave's tile.
@@ -376,6 +392,10 @@ static __global__ void pd_partial(
             m_run = m_new;
             if (sm_sub == 0) {
                 alpha_s[sm_row] = alpha;
+                if constexpr (SEL) {
+                    W[(((int64_t) c * gridDim.y + head) * gridDim.z + blockIdx.z) * R + sm_row] =
+                        sum > 0.0f && sm_row < n_rows ? m_run + logf(sum) : -INFINITY;
+                }
             }
         }
         __syncthreads();
@@ -476,6 +496,44 @@ static __global__ void pd_partial(
         ML_part[base + sm_row] = make_float2(m_run, l_run);
     }
 #endif // PD_RDNA4
+}
+
+// The attention weight of one page per block, summed over the query rows: exp(chunk log-sum-exp - row log-sum-exp) over
+// the page's chunks (pd_partial, SEL), one thread per query row.
+static __global__ void pd_page_weights(const float * __restrict__ W, const float * __restrict__ lse, const int32_t * __restrict__ table,
+        const int n_chunks, const int nb, const int gqa, const int n_heads, const int tile_rows, float * __restrict__ weights) {
+    const int page = blockIdx.x;
+    const int tid  = threadIdx.x;
+    __shared__ float part[PD_NWARPS];
+
+    float w = 0.0f;
+    const bool skip = table[page] == PD_SKIP;
+    for (int i = tid; !skip && i < nb * gqa * n_heads; i += PD_NWARPS * 32) {
+        const int r = i % (nb * gqa), head = i / (nb * gqa);
+        const float l = lse[(r / gqa) * (n_heads * gqa) + head * gqa + r % gqa];
+        for (int c = page * (PD_PAGE / PD_CHUNK); l != -INFINITY && c < min(n_chunks, (page + 1) * (PD_PAGE / PD_CHUNK)); ++c) {
+            w += expf(W[((int64_t) c * n_heads + head) * tile_rows + r] - l);
+        }
+    }
+    for (int o = 16; o > 0; o /= 2) {
+        w += __shfl_xor(w, o, 32);
+    }
+    if (tid % 32 == 0) {
+        part[tid / 32] = w;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < PD_NWARPS; ++i) {
+            w += part[i];
+        }
+        weights[page] = skip ? -1.0f : w;
+        __threadfence_system();
+    }
+}
+
+static __global__ void pd_weights_signal(const int32_t * tag, uint32_t * ready) {
+    __threadfence_system();
+    __hip_atomic_store(ready, (uint32_t) tag[2], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 // One block per (row, KV head), one thread per output dim. With lse, also the row's log-sum-exp (max + log(rowsum),

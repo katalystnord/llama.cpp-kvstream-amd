@@ -474,6 +474,7 @@ public:
     uint64_t      kv_layout     = 0;
     bool          kv_synced     = false;
     uint32_t      kv_split      = 0; // pages the CPU attends (split attention), which shape the page table
+    bool          kv_selects    = false; // the attention measures the pages (page selection)
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed

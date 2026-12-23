@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -52,6 +53,15 @@
 // splits while every attended page is resident. LLAMA_KV_SPLIT_THREADS sets the CPU threads (default: two thirds of
 // the hardware threads).
 //
+// Page selection (LLAMA_KV_STREAM_SELECT=N, off by default, approximate): decode ubatches of up to select_max_tokens
+// stream only N of the pages that are not resident, each layer its own: the ones that got the most attention the last
+// time every page was read. That full read is the first such ubatch and then every LLAMA_KV_STREAM_SELECT_EVERY-th
+// (default 16), and the attention itself measures the weights (ggml_flash_attn_ext_set_kv_stream, SELECT). The other
+// pages are not attended in between, so a page that becomes important is missed until the next full read. Longer drafts
+// read every page but are not measured. Prefill, a jump back in the cache, a resize or a state restore makes the next one
+// a full read. Not combined with split attention. The log reports how much of each full read's attention the pages
+// chosen before it held.
+//
 // Stalls: every wait of the copy queue is bounded (LLAMA_KV_STREAM_TIMEOUT seconds, default 30) and aborts with the queue
 // state; the attention's waits trap after 60 s.
 // what one layer attends in a graph (llama_kv_cache::get_kv_stream_attn)
@@ -85,6 +95,9 @@ public:
     // row tiles are the faster of the two up to 96 query tokens (at 64k: 2.3x at 17, 1.2x at 65, 1.1x at 96) and the
     // slower from 128.
     static constexpr uint32_t decode_max_tokens = 96;
+
+    // page selection: the largest ubatch the backend's attention measures pages for
+    static constexpr uint32_t select_max_tokens = 8;
 
     // pool tensors of one layer: [n_embd_gqa, n_slots*page_size]
     struct layer {
@@ -138,9 +151,13 @@ public:
     // the current ubatch attends pages that stream (its attention waits for the copy engine)
     bool synced() const { return n_streamed > 0; }
 
-    // the kv-stream input (ggml_flash_attn_ext_set_kv_stream): I32 [max(n_pages, 2), 1 + n_layer]; row 0 the step tags
-    // (the copy tag, the split tag), row 1 + ikv layer ikv's page table: n_pages = n_kv/page_size - split_pages()
-    // entries from the first page after the CPU's, slots of resident pages, -1 - ring index of streamed ones
+    // page selection: the attention of the current ubatch measures the pages, and may skip some
+    bool selects() const { return sel_active; }
+
+    // the kv-stream input (ggml_flash_attn_ext_set_kv_stream): I32 [max(n_pages, 3), 1 + n_layer]; row 0 the step tags
+    // (the copy tag, the split tag, the selection tag), row 1 + ikv layer ikv's page table: n_pages = n_kv/page_size - split_pages()
+    // entries from the first page after the CPU's, slots of resident pages, -1 - ring index of streamed ones,
+    // GGML_FA_PAGE_SKIP for those the layer does not attend
     void set_input(ggml_tensor * dst, uint32_t n_kv) const;
 
     // layer ikv's host-visible addresses for ggml_flash_attn_ext_set_kv_stream (its sync flags, the page runs, its split
@@ -215,12 +232,16 @@ private:
     void evict(uint32_t page);
     void zero_host(uint32_t page);
 
-    // copies of one ubatch: runs of host pages to slot pages, for every layer
+    // runs of host pages (page) to pages of the device slot (slot): one list for every layer, or one per layer
+    typedef std::vector<std::vector<run>> layer_runs;
+    static const std::vector<run> & runs_of(const layer_runs & l, int32_t ikv) { return l.size() == 1 ? l[0] : l[ikv]; }
+
+    // copies of one ubatch
     struct job {
         uint32_t tag;
-        std::vector<run> copies; // page: host page, slot: page index in the device slot
+        std::shared_ptr<const layer_runs> copies;
         ggml_backend_event_t wb = nullptr; // write-backs the copies read, recorded on the compute stream
-        bool small = false;                // a decode ubatch (decode_max_tokens): prefetch the next one
+        bool ahead = false;                // the next ubatch probably streams the same: prefetch it
         uint64_t ubatch = 0;               // n_prepared when it was queued
     };
 
@@ -230,7 +251,7 @@ private:
         uint64_t         ubatch = 0; // the ubatch it was copied for: the one after its job's
         uint64_t         epoch  = 0;
         uint64_t         g_end  = 0; // copy events up to the prefetched layers
-        std::vector<run> copies;
+        std::shared_ptr<const layer_runs> copies;
     };
     static constexpr int32_t n_prefetch = 2; // one layer per device slot
 
@@ -352,6 +373,33 @@ private:
     std::deque<split_job>              split_jobs;
     ggml_threadpool *                  split_pool    = nullptr;
     std::vector<uint8_t>               split_work;
+
+    // page selection
+    void sel_reset();                             // the next ubatch that can measure reads every page
+    void sel_harvest();                           // take over the weights of the last full read, if it has finished
+    bool sel_step(uint32_t n_tokens, uint32_t cell0, uint32_t n_out); // true: stream only the chosen pages
+    void sel_choose(uint32_t n_att);
+    uint32_t              sel_pages   = 0;        // LLAMA_KV_STREAM_SELECT, 0: off
+    uint32_t              sel_every   = 16;       // LLAMA_KV_STREAM_SELECT_EVERY
+    float *               sel_shared  = nullptr;  // [n_layer][n_pages], written by the attention
+    uint32_t *            sel_ready   = nullptr;  // [n_layer]
+    bool                  sel_active  = false;    // the current ubatch measures
+    bool                  sel_partial = false;    // the current ubatch skips pages
+    bool                  sel_valid   = false;    // sel_weights may be used
+    uint32_t              sel_tag     = 0;        // counts the ubatches that measure
+    uint32_t              sel_pending = 0;        // tag of a full read whose weights were not taken yet, 0: none
+    uint32_t              sel_left    = 0;        // ubatches until the next full read
+    uint32_t              sel_cell0   = 0;        // first cell of the last ubatch
+    std::vector<float>    sel_weights;            // [n_layer][n_pages] of the last full read
+    std::vector<int32_t>  sel_ring;               // [n_layer][n_pages] ring index of a chosen page, -1 otherwise
+    std::shared_ptr<const layer_runs> sel_copies; // the chosen pages, null: to be chosen
+    uint64_t              sel_layout  = 0;        // what they were chosen for
+    uint32_t              sel_n_att   = 0;
+    uint64_t              sel_n_full  = 0;        // statistics: full reads, skipping ubatches
+    uint64_t              sel_n_part  = 0;
+    uint64_t              sel_n_held  = 0;        // share of a full read's attention on the pages used before it
+    double                sel_held    = 0.0;
+    double                sel_held_min = 1.0;     // of one layer
 
     bool     debug_rotate = false;
 

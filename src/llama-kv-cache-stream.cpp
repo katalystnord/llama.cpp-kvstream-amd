@@ -89,7 +89,7 @@ ggml_tensor * llama_kv_cache::build_input_kv_pages(ggml_context * ctx, uint32_t 
     // the step tags in row 0, then one page table per layer, without the pages the CPU attends (split attention); see
     // llama_kv_stream::set_input
     const int64_t n_pages = (int64_t) n_kv/llama_kv_stream::page_size - stream->split_pages();
-    ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_pages, 2), 1 + layers.size());
+    ggml_tensor * res = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_pages, 3), 1 + layers.size());
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kv_stream");
 
@@ -293,6 +293,9 @@ llama_kv_stream_attn llama_kv_cache::get_kv_stream_attn(ggml_context * ctx, ggml
         res.flags  |= GGML_FA_KV_STREAM_PAGES;
         if (n_tokens > llama_kv_stream::decode_max_tokens) {
             res.flags |= GGML_FA_KV_STREAM_RUNS;
+        }
+        if (stream->selects() && n_tokens <= llama_kv_stream::select_max_tokens) {
+            res.flags |= GGML_FA_KV_STREAM_SELECT;
         }
         if (stream->split_pages() > 0) {
             res.split      = stream->split(ikv);

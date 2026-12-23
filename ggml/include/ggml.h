@@ -2436,7 +2436,14 @@ extern "C" {
         GGML_FA_KV_STREAM_SYNC  = 4,
         // Split attention (kv->split, see ggml_fa_split), tag[1] its step.
         GGML_FA_KV_STREAM_SPLIT = 8,
+        // Page selection (with PAGES): table entries may be GGML_FA_PAGE_SKIP, and the op stores to weights[i] the
+        // attention weight of logical page i, summed over the query rows (-1 for a skipped page), then
+        // *weights_ready = tag[2]. Both must be visible to the host and the backend.
+        GGML_FA_KV_STREAM_SELECT = 16,
     };
+
+    // a page table entry: nothing attends the logical page
+    #define GGML_FA_PAGE_SKIP INT32_MIN
 
     // The host-visible addresses a kv-stream FLASH_ATTN_EXT uses, in memory the caller owns and keeps valid (and
     // current) while graphs that use it exist. Every backend that runs the op (or a copy of its graph) reads the same
@@ -2446,10 +2453,12 @@ extern "C" {
         uint32_t                       * consumed; // SYNC
         const struct ggml_fa_page_runs * runs;     // RUNS
         struct ggml_fa_split           * split;    // SPLIT
+        float                          * weights;       // SELECT, [n_pages]
+        uint32_t                       * weights_ready; // SELECT
     };
 
     // kv-stream: input, I32 [n_cols, n_rows] contiguous, carries what changes per ubatch: row 0 the step tag (tag[0],
-    // and tag[1] with SPLIT), rows 1.. the page tables (row `table`, n_pages entries, n_pages <= n_cols). ring holds the
+    // tag[1] with SPLIT, and tag[2] with SELECT), rows 1.. the page tables (row `table`, n_pages entries, n_pages <= n_cols). ring holds the
     // ring's K and V rows (any type, ggml_nbytes(ring) >= ring_v_offs + its V rows), or NULL. table, n_pages,
     // page_size, ring and ring_v_offs are only used with PAGES.
     // The ring is laid out like the K/V it stands in for, and ggml cannot check it (it is raw bytes): a table entry

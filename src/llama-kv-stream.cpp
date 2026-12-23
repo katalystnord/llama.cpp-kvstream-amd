@@ -102,6 +102,12 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
     if (const char * threads = getenv("LLAMA_KV_SPLIT_THREADS")) {
         split_threads = std::max(1, atoi(threads));
     }
+    if (const char * n = getenv("LLAMA_KV_STREAM_SELECT")) {
+        sel_pages = std::max(0, atoi(n));
+    }
+    if (const char * n = getenv("LLAMA_KV_STREAM_SELECT_EVERY")) {
+        sel_every = std::max(1, atoi(n));
+    }
     split_desc.resize(layers.size());
     fa_desc.resize(layers.size());
     if (debug_rotate && n_slots < n_pages) {
@@ -123,6 +129,14 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
 }
 
 llama_kv_stream::~llama_kv_stream() {
+    if (sel_n_part > 0) {
+        LLAMA_LOG_INFO("%s: page selection: %llu full reads, %llu ubatches with %u streamed pages per layer\n", __func__,
+                (unsigned long long) sel_n_full, (unsigned long long) sel_n_part, sel_pages);
+        if (sel_n_held > 0) {
+            LLAMA_LOG_INFO("%s: page selection: the pages in use held %.2f%% of the attention of the full read after them "
+                    "(worst layer %.2f%%)\n", __func__, 100.0*sel_held/sel_n_held, 100.0*sel_held_min);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mtx);
         stop = true;
@@ -249,7 +263,7 @@ void llama_kv_stream::set_backend(ggml_backend_t backend, int64_t n_head) {
     ggml_tensor * q     = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, nb, n_head, 1);
     ggml_tensor * mask  = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, page_size, nb, 1, 1);
     // the kv-stream input: the step tags, then one page table of one page
-    ggml_tensor * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 2);
+    ggml_tensor * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 3, 2);
     ggml_tensor * fa    = ggml_flash_attn_ext(ctx.get(), q, heads(pk), heads(pv), mask, 1.0f, 0.0f, 0.0f);
     ggml_fa_page_run  probe_run  = { 0, 0, 1, 1 };
     ggml_fa_page_runs probe_runs = { 1, &probe_run };
@@ -327,6 +341,37 @@ void llama_kv_stream::set_backend(ggml_backend_t backend, int64_t n_head) {
                     debug_rotate ? "LLAMA_KV_STREAM_DEBUG=rotate is set" : "the backend's attention does not merge a CPU part");
             split_frac = 0.0f;
             tuner.on   = false;
+        }
+    }
+
+    // page selection: does the backend's decode attention skip pages and measure the others?
+    if (sel_pages > 0 && !sel_shared) {
+        const char * why = !ce ? "no pages stream" : debug_rotate ? "LLAMA_KV_STREAM_DEBUG=rotate is set" :
+            split_frac > 0.0f || tuner.on ? "it does not combine with split attention" : nullptr;
+        if (!why) {
+            ggml_tensor * qs = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, 1, n_head, 1);
+            ggml_tensor * ms = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, page_size, 1, 1, 1);
+            ggml_tensor * fs = ggml_flash_attn_ext(ctx.get(), qs, heads(pk), heads(pv), ms, 1.0f, 0.0f, 0.0f);
+            float    probe_f = 0.0f;
+            uint32_t probe_u = 0;
+            ggml_fa_kv_stream probe_kvss = {};
+            probe_kvss.weights       = &probe_f;
+            probe_kvss.weights_ready = &probe_u;
+            ggml_flash_attn_ext_set_kv_stream(fs, input, nullptr, 0, 1, 1, page_size, &probe_kvss,
+                    GGML_FA_KV_STREAM_PAGES | GGML_FA_KV_STREAM_SELECT);
+            ggml_prec_set_acc(fs, GGML_PREC_F32);
+            why = ggml_backend_supports_op(backend, fs) ? nullptr : "the backend's attention does not measure pages";
+        }
+        if (why) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_SELECT is set, but %s; page selection is off\n", __func__, why);
+            sel_pages = 0;
+        } else {
+            sel_shared = (float *)    ce_iface->alloc_shared(ce, layers.size()*n_pages*sizeof(float));
+            sel_ready  = (uint32_t *) ce_iface->alloc_shared(ce, layers.size()*sizeof(uint32_t));
+            sel_weights.assign(layers.size()*n_pages, 0.0f);
+            sel_active = true; // graphs reserved before the first ubatch count the measurement's scratch
+            LLAMA_LOG_INFO("%s: page selection (approximate): between full reads, one ubatch in %u, decode streams at most "
+                    "%u pages per layer\n", __func__, sel_every, sel_pages);
         }
     }
 
@@ -424,6 +469,7 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     GGML_ASSERT(n_kv % page_size == 0);
 
     n_prepared++;
+    sel_harvest();
 
     const uint32_t n_att = std::min(n_kv/page_size, n_pages);
 
@@ -515,6 +561,15 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         }
     }
 
+    sel_partial = false;
+    if (sel_shared) {
+        uint32_t n_out = 0;
+        for (uint32_t p = 0; p < n_att; ++p) {
+            n_out += page_slot[p] < 0;
+        }
+        sel_partial = sel_step(cells.size(), *std::min_element(cells.begin(), cells.end()), n_out);
+    }
+
     std::vector<run> copies;
     for (uint32_t p = 0; p < n_att; ++p) {
         if (page_slot[p] >= 0) {
@@ -526,6 +581,9 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         if (p < n_split) {
             continue; // the CPU reads it in the host store
         }
+        if (sel_partial) {
+            continue; // the layers stream their own (sel_choose)
+        }
         page_ring[p] = n_streamed++;
         const uint32_t dst = decode ? page_ring[p] : p;
         if (!copies.empty() && copies.back().page + copies.back().n == p && copies.back().slot + copies.back().n == dst) {
@@ -535,11 +593,16 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         }
     }
 
+    if (sel_partial) {
+        sel_choose(n_att);
+        n_streamed = sel_pages;
+    }
+
     // packed, the streamed pages must fit the slots (sized in set_backend)
     GGML_ASSERT(!decode || (int64_t) n_streamed*page_size <= slots[0].k->ne[1]);
 
     run_list.clear();
-    for (uint32_t p = 0; p < n_att; ++p) {
+    for (uint32_t p = 0; p < n_att && !sel_partial; ++p) { // the runs are for prefill
         const int32_t pool = page_slot[p] >= 0;
         const int32_t pos  = pool ? page_slot[p] : page_ring[p];
         if (!run_list.empty() && run_list.back().pool == pool && run_list.back().pos + run_list.back().n == pos) {
@@ -571,7 +634,10 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
     tag++;
     {
         std::lock_guard<std::mutex> lock(mtx);
-        jobs.push_back({ tag, std::move(copies), wb_pending, cells.size() <= decode_max_tokens, n_prepared });
+        // after a full read, the next ubatch streams the pages it chooses
+        const bool ahead = cells.size() <= decode_max_tokens && (!sel_active || sel_partial || sel_every == 1);
+        jobs.push_back({ tag, sel_partial ? sel_copies : std::make_shared<const layer_runs>(1, std::move(copies)), wb_pending,
+            ahead, n_prepared });
         n_jobs++;
     }
     wb_pending = nullptr;
@@ -581,6 +647,112 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
         copier    = std::thread([this]() { copier_main(); });
         publisher = std::thread([this]() { publisher_main(); });
     }
+}
+
+void llama_kv_stream::sel_reset() {
+    sel_valid   = false;
+    sel_pending = 0;
+    sel_copies.reset();
+}
+
+void llama_kv_stream::sel_harvest() {
+    if (sel_pending == 0) {
+        return;
+    }
+    const uint32_t t = sel_pending;
+    sel_pending = 0;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        if (flag_load(sel_ready + ikv) != t) {
+            return; // still running (or it did not measure): read every page once more
+        }
+    }
+    // no later graph was queued, so nothing writes them now
+    std::copy(sel_shared, sel_shared + sel_weights.size(), sel_weights.begin());
+
+    if (sel_copies) {
+        // how good were the pages in use until this full read? The resident ones count as attended
+        double sum = 0.0;
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const float * w = sel_weights.data() + ikv*n_pages;
+            double all = 0.0, held = 0.0;
+            for (uint32_t p = 0; p < sel_n_att; ++p) {
+                all  += w[p];
+                held += page_slot[p] >= 0 || sel_ring[ikv*n_pages + p] >= 0 ? w[p] : 0.0f;
+            }
+            const double share = all > 0.0 ? held/all : 1.0;
+            sum += share;
+            sel_held_min = std::min(sel_held_min, share);
+        }
+        sel_held += sum/layers.size();
+        sel_n_held++;
+        sel_copies.reset();
+    }
+    sel_valid = true;
+    sel_left  = sel_every - 1;
+}
+
+bool llama_kv_stream::sel_step(uint32_t n_tokens, uint32_t cell0, uint32_t n_out) {
+    // speculative decoding takes back a few cells all the time; further back, the text is another one
+    const bool back = cell0 + page_size < sel_cell0;
+    sel_cell0 = cell0;
+    if (n_tokens > decode_max_tokens || back) {
+        sel_reset();
+    }
+    // a long draft reads every page without measuring, and leaves the choice as it is
+    sel_active = n_tokens <= select_max_tokens && n_out > 0;
+    if (!sel_active) {
+        return false;
+    }
+    sel_tag++;
+    if (sel_valid && sel_left > 0 && n_out > sel_pages) {
+        sel_left--;
+        sel_n_part++;
+        return true;
+    }
+    sel_valid   = false;
+    sel_pending = sel_tag;
+    sel_n_full++;
+    return false;
+}
+
+void llama_kv_stream::sel_choose(uint32_t n_att) {
+    if (sel_copies && sel_layout == layout_id && sel_n_att == n_att) {
+        return;
+    }
+    sel_layout = layout_id;
+    sel_n_att  = n_att;
+
+    std::vector<uint32_t> out;
+    for (uint32_t p = 0; p < n_att; ++p) {
+        if (page_slot[p] < 0) {
+            out.push_back(p);
+        }
+    }
+    GGML_ASSERT(out.size() > sel_pages);
+
+    sel_ring.assign(layers.size()*n_pages, -1);
+    auto res = std::make_shared<layer_runs>(layers.size());
+    std::vector<uint32_t> best;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const float * w = sel_weights.data() + ikv*n_pages;
+        best = out;
+        // the newer page of two equal ones
+        std::nth_element(best.begin(), best.begin() + sel_pages, best.end(), [&](uint32_t a, uint32_t b) {
+            return w[a] != w[b] ? w[a] > w[b] : a > b;
+        });
+        best.resize(sel_pages);
+        std::sort(best.begin(), best.end());
+        auto & runs = (*res)[ikv];
+        for (uint32_t i = 0; i < sel_pages; ++i) {
+            sel_ring[ikv*n_pages + best[i]] = i;
+            if (!runs.empty() && runs.back().page + runs.back().n == best[i]) {
+                runs.back().n++;
+            } else {
+                runs.push_back({ best[i], i, 1 });
+            }
+        }
+    }
+    sel_copies = std::move(res);
 }
 
 template <typename F>
@@ -657,13 +829,21 @@ void llama_kv_stream::copier_main() {
         return true;
     };
 
-    auto same_copies = [](const std::vector<run> & a, const std::vector<run> & b) {
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const run & x, const run & y) {
-            return x.page == y.page && x.slot == y.slot && x.n == y.n;
-        });
-    };
-
     const int32_t n_layer = (int32_t) layers.size();
+
+    // of the prefetched layers
+    auto same_copies = [&](const layer_runs & la, const layer_runs & lb) {
+        for (int32_t ikv = 0; ikv < std::min(n_prefetch, n_layer); ++ikv) {
+            const auto & a = runs_of(la, ikv);
+            const auto & b = runs_of(lb, ikv);
+            if (a.size() != b.size() || !std::equal(a.begin(), a.end(), b.begin(), [](const run & x, const run & y) {
+                return x.page == y.page && x.slot == y.slot && x.n == y.n;
+            })) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     while (true) {
         job j;
@@ -687,7 +867,7 @@ void llama_kv_stream::copier_main() {
         // and may have evicted pages that the prefetch copied before their write-back.
         int32_t first = 0;
         if (pf.valid && pf.ubatch == j.ubatch && pf.epoch == epoch.load(std::memory_order_acquire) &&
-            same_copies(pf.copies, j.copies)) {
+            same_copies(*pf.copies, *j.copies)) {
             if (!wait_for([&]() { return n_published.load(std::memory_order_acquire) >= pf.g_end; },
                           "the prefetched copies to land", 0, j.tag)) {
                 return;
@@ -701,21 +881,21 @@ void llama_kv_stream::copier_main() {
         pf.valid = false;
 
         for (int32_t ikv = first; ikv < n_layer; ++ikv) {
-            if (!queue_layer(ikv, j.tag, j.copies, false)) {
+            if (!queue_layer(ikv, j.tag, runs_of(*j.copies, ikv), false)) {
                 return;
             }
         }
 
         // nothing queued behind a decode ubatch: copy the first layers of the next one while the host works
         bool idle = false;
-        if (j.small) {
+        if (j.ahead) {
             std::lock_guard<std::mutex> lock(mtx);
             idle = jobs.empty() && !stop;
         }
         if (idle) {
             pf.epoch = epoch.load(std::memory_order_acquire);
             for (int32_t ikv = 0; ikv < std::min(n_prefetch, n_layer); ++ikv) {
-                if (!queue_layer(ikv, j.tag + 1, j.copies, true)) {
+                if (!queue_layer(ikv, j.tag + 1, runs_of(*j.copies, ikv), true)) {
                     return;
                 }
             }
@@ -981,6 +1161,7 @@ void llama_kv_stream::drain() {
 }
 
 void llama_kv_stream::cancel() {
+    sel_reset();
     // no attention is left that could release the slots or hand over Q for the current tags: do it in its place, so that
     // the threads finish the work queued for the graph that did not run
     if (copier.joinable()) {
@@ -1037,6 +1218,10 @@ void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
     std::fill(data, data + nc, 0);
     data[0] = (int32_t) tag;
     data[1] = (int32_t) split_tag;
+    if (sel_active) {
+        GGML_ASSERT(nc >= 3);
+        data[2] = (int32_t) sel_tag;
+    }
 
     // the CPU's pages come first and are not in the table
     const int64_t n_table = (int64_t) n_kv/page_size - n_split;
@@ -1048,11 +1233,19 @@ void llama_kv_stream::set_input(ggml_tensor * dst, uint32_t n_kv) const {
             continue;
         }
         const int64_t p = i + n_split;
-        GGML_ASSERT(page_slot[p] >= 0 || page_ring[p] >= 0);
+        GGML_ASSERT(page_slot[p] >= 0 || page_ring[p] >= 0 || sel_partial);
         table[i] = page_slot[p] >= 0 ? page_slot[p] : -1 - page_ring[p];
     }
     for (int64_t l = 2; l < dst->ne[1]; ++l) {
         std::copy(table, table + nc, data + l*nc);
+    }
+    for (int64_t l = 0; sel_partial && l < (int64_t) layers.size(); ++l) {
+        for (int64_t p = 0; p < n_table; ++p) {
+            if (page_slot[p] < 0) {
+                const int32_t r = sel_ring[l*n_pages + p];
+                table[l*nc + p] = r >= 0 ? -1 - r : GGML_FA_PAGE_SKIP;
+            }
+        }
     }
 }
 
@@ -1062,6 +1255,10 @@ const ggml_fa_kv_stream * llama_kv_stream::fa_kv_stream(int32_t ikv) const {
     d.consumed = consumed(ikv);
     d.runs     = page_runs();
     d.split    = split(ikv);
+    if (sel_shared) {
+        d.weights       = sel_shared + (size_t) ikv*n_pages;
+        d.weights_ready = sel_ready + ikv;
+    }
     return &d;
 }
 
@@ -1083,6 +1280,7 @@ std::vector<llama_kv_stream::run> llama_kv_stream::runs(uint32_t n_kv) const {
 
 void llama_kv_stream::clear() {
     drain();
+    sel_reset();
 
     page_slot.assign(n_pages, -1);
     slot_page.assign(n_slots, -1);
@@ -1105,6 +1303,9 @@ void llama_kv_stream::release_pool() {
     }
     page_ring.assign(n_pages, -1);
     n_streamed = 0;
+    // the graphs reserved before the next ubatch count the measurement's scratch
+    sel_reset();
+    sel_active = sel_shared != nullptr;
     slots_buf.reset();
 }
 
@@ -1165,6 +1366,7 @@ void llama_kv_stream::get_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1,
 
 void llama_kv_stream::set_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1, const void * src) {
     drain();
+    sel_reset();
     if (backend) {
         ggml_backend_synchronize(backend);
     }

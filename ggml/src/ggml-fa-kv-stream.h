@@ -56,6 +56,10 @@ static inline const struct ggml_fa_page_runs * ggml_flash_attn_ext_get_page_runs
     return ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_RUNS ? ggml_flash_attn_ext_kvs(t)->runs : NULL;
 }
 
+static inline bool ggml_flash_attn_ext_selects(const struct ggml_tensor * t) {
+    return (ggml_flash_attn_ext_kvs_flags(t) & GGML_FA_KV_STREAM_SELECT) != 0;
+}
+
 // the ring's K and V rows (same layout as K and V), NULL when not paged or without a ring
 static inline const char * ggml_flash_attn_ext_get_ring_k(const struct ggml_tensor * t) {
     const struct ggml_tensor * ring = t->src[GGML_FA_SRC_RING];

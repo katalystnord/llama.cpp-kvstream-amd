@@ -16,6 +16,11 @@ Switch it on with `--kv-stream`, and set the memory for resident pages with `--k
 cache, attention heads of size 256, and a q8_0 K cache with a q8_0 or q4_0 V cache, or q4_0 for both. `--kv-window N` is
 stew675's own long-context path; the two cannot be combined.
 
+Experimental: `LLAMA_KV_STREAM_SELECT=N` reads all pages only once every `LLAMA_KV_STREAM_SELECT_EVERY` steps (default
+16) while writing. In between, each layer streams the N pages that got the most attention in the last full read. This
+copies less, but it is approximate: a page that becomes important is missed until the next full read. Off by default,
+and not tested on a GPU yet.
+
 ## Branches
 
 | Branch | What it adds | State |
