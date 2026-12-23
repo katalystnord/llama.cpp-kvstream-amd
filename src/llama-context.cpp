@@ -1316,7 +1316,7 @@ llama_context::llama_context(
         // together with one fixed resident size: the decode size is the prefill size, so there is no trade.
         // Measured on Qwen3.6 35B-A3B (-ncmoe 22): decode within 1-5 % of dense, agreement at 90K 99.0 %.
         if (cparams.kv_resident_size > 0 && !model.moe_host_expert_bytes.empty() && cparams.kv_resident_size_decode != 0) {
-            LLAMA_LOG_INFO("%s: KV streaming with host-resident MoE experts: resident size fixed at %zu MiB\n",
+            LLAMA_LOG_WARN("%s: KV streaming with host-resident MoE experts: the decode budget is ignored, resident size fixed at %zu MiB\n",
                     __func__, cparams.kv_resident_size >> 20);
             cparams.kv_resident_size_decode = 0;
         }
@@ -4777,6 +4777,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            kv_stream_cancel();
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -5942,6 +5944,8 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
 class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
+
+    bool size_only() const override { return true; }
 
     void write(const void * /* src */, size_t size) override {
         size_written += size;

@@ -16,6 +16,9 @@ public:
 
     virtual bool layout_only() const { return false; }
 
+    // counts the bytes and ignores what they hold
+    virtual bool size_only() const { return false; }
+
     // bytes written so far
     virtual size_t n_bytes() = 0;
 

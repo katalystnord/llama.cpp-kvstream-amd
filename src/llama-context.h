@@ -658,6 +658,7 @@ private:
     void kv_stream_attach(const llama_context_params & params);
     // before a batch: switch the phase and resize the pool where needed; false as switch_phase
     bool kv_stream_prepare_batch(uint32_t n_tokens_all);
+    void kv_stream_cancel(); // the ubatch prepared last did not run
 
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {

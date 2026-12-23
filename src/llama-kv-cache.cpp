@@ -344,6 +344,11 @@ llama_kv_cache::llama_kv_cache(
             sl.push_back({ layer.k, layer.v });
         }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layers[0].k->buffer));
+        for (const auto & layer : layers) {
+            if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer)) != dev) {
+                throw std::runtime_error("KV streaming requires every attention layer on the same device");
+            }
+        }
         stream = std::make_unique<llama_kv_stream>(sl, n_slots, n_slots_decode, kv_size, dev, no_alloc);
     }
 
@@ -1260,9 +1265,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
-void llama_kv_cache::prepare_stream(const slot_info & sinfo, uint32_t n_kv) {
+void llama_kv_cache::prepare_stream(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch) {
     if (stream) {
-        stream->prepare(sinfo.idxs[0], n_kv);
+        kv_stream_prepare(sinfo, n_kv, ubatch);
     }
 }
 
@@ -2705,8 +2710,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
             if (stream) {
-                std::vector<uint8_t> buf(buf_size);
-                stream->get_rows(&layer - layers.data(), false, range.first, range.second, buf.data());
+                std::vector<uint8_t> buf(io.size_only() ? 0 : buf_size);
+                if (!io.size_only()) {
+                    stream->get_rows(&layer - layers.data(), false, range.first, range.second, buf.data());
+                }
                 io.write(buf.data(), buf_size);
             } else {
                 io.write_tensor(k, range.first * k_size_row, buf_size);
@@ -2738,8 +2745,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
                 if (stream) {
-                    std::vector<uint8_t> buf(buf_size);
-                    stream->get_rows(&layer - layers.data(), true, range.first, range.second, buf.data());
+                    std::vector<uint8_t> buf(io.size_only() ? 0 : buf_size);
+                    if (!io.size_only()) {
+                        stream->get_rows(&layer - layers.data(), true, range.first, range.second, buf.data());
+                    }
                     io.write(buf.data(), buf_size);
                 } else {
                     io.write_tensor(v, range.first * v_size_row, buf_size);
@@ -3335,7 +3344,7 @@ bool llama_kv_cache_context::apply() {
     // extent goes along as the windowed KV's spill boundary (issue #314 F7).
     kv->grow_regions(n_kv, kv->get_n_kv_used(sinfos[i_cur]));
     // not in apply_ubatch: prepare() applies every ubatch of a batch to find their slots, then undoes them
-    kv->prepare_stream(sinfos[i_cur], n_kv);
+    kv->prepare_stream(sinfos[i_cur], n_kv, ubatches[i_cur]);
 
     return true;
 }
