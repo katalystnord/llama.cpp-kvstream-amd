@@ -33,6 +33,3 @@ void ggml_cuda_fattn_new_graph_eval(ggml_backend_cuda_context & ctx);
 // the context is freed: print the census (GGML_CUDA_FA_KQ_BLOCKS_CENSUS=1) and free the shared bitmap
 void ggml_cuda_fattn_kq_blocks_free(ggml_backend_cuda_context & ctx);
 
-// writes n_rows rows of n_cols columns to out: 0 before col0, then mask's columns (a mask narrower than its K/V widened)
-void ggml_cuda_fattn_widen_mask(const ggml_tensor * mask, int64_t n_rows, half * out, int64_t n_cols, int64_t col0,
-        cudaStream_t stream);

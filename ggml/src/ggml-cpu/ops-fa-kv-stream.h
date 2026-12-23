@@ -24,48 +24,11 @@ static inline __m256 ggml_fa_expf_8(__m256 x) {
 #if defined(__AVX2__)
 #include <immintrin.h>
 
-// Scores of a block of the grouped-query decode path, q8_0 K against q8_0 query vectors: out[j*ldo + t] = q_j . k_t
-// for nq query vectors (q_row bytes apart) and nt K rows (krow), nb blocks of 32 each. The arithmetic of
-// ggml_vec_dot_q8_0_q8_0 (AVX2) in the same order, but each 32-byte part of a K row is loaded once for up to 8 query
-// vectors held in registers, and there is no call per (row, query vector).
 static inline float ggml_fa_gqa_hsum_8(const __m256 x) {
     __m128 res = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
     res = _mm_add_ss(res, _mm_movehdup_ps(res));
     return _mm_cvtss_f32(res);
-}
-
-static void ggml_fa_gqa_scores_q8_0(const char * const * krow, int64_t nt, const char * q, size_t q_row, int64_t nq,
-        int64_t nb, float * out, int64_t ldo) {
-    constexpr size_t bs = sizeof(ggml_fp16_t) + 32; // a q8_0 block: f16 scale, 32 int8
-    const __m256i ones = _mm256_set1_epi16(1);
-    for (int64_t j0 = 0; j0 < nq; j0 += 8) {
-        const int64_t jn = std::min<int64_t>(8, nq - j0);
-        for (int64_t t = 0; t < nt; ++t) {
-            __m256 acc[8];
-            for (int a = 0; a < 8; ++a) {
-                acc[a] = _mm256_setzero_ps();
-            }
-            for (int64_t b = 0; b < nb; ++b) {
-                const char *  kb = krow[t] + b*bs;
-                const float   dk = GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) kb);
-                const __m256i kx = _mm256_loadu_si256((const __m256i *) (kb + sizeof(ggml_fp16_t)));
-                const __m256i ax = _mm256_sign_epi8(kx, kx);
-                for (int a = 0; a < 8; ++a) {
-                    if (a < jn) {
-                        const char *  qb  = q + (j0 + a)*q_row + b*bs;
-                        const __m256i qy  = _mm256_loadu_si256((const __m256i *) (qb + sizeof(ggml_fp16_t)));
-                        const __m256i dot = _mm256_madd_epi16(ones, _mm256_maddubs_epi16(ax, _mm256_sign_epi8(qy, kx)));
-                        const __m256  d   = _mm256_set1_ps(dk*GGML_CPU_FP16_TO_FP32(*(const ggml_fp16_t *) qb));
-                        acc[a] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(dot), acc[a]);
-                    }
-                }
-            }
-            for (int a = 0; a < jn; ++a) {
-                out[(j0 + a)*ldo + t] = ggml_fa_gqa_hsum_8(acc[a]);
-            }
-        }
-    }
 }
 
 #if defined(__FMA__) && defined(__F16C__)
@@ -231,22 +194,6 @@ static inline void ggml_fa_gqa_q8_0_to_f32(const char * x, float * y, int64_t n)
         }
     }
 }
-
-static bool ggml_fa_gqa_ril_prefetch() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_FA_GQA_PREFETCH");
-        return !e || atoi(e) != 0;
-    }();
-    return on;
-}
-
-static bool ggml_fa_gqa_ril_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_FA_GQA_RIL");
-        return !e || atoi(e) != 0;
-    }();
-    return on;
-}
 #endif // __FMA__ && __F16C__
 #endif
 
@@ -324,7 +271,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
 #if defined(GGML_FA_GQA_RIL)
     ggml_type const k_vdt = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
     const bool use_ril = (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && k_vdt == GGML_TYPE_Q8_0 && DK % 32 == 0 && DV % 32 == 0 &&
-        DK/32 <= GGML_FA_GQA_RIL_MAX_NB && logit_softcap == 0.0f && ggml_fa_gqa_ril_enabled();
+        DK/32 <= GGML_FA_GQA_RIL_MAX_NB && logit_softcap == 0.0f;
 #else
     const bool use_ril = false;
 #endif
@@ -368,11 +315,6 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
     float               slope[GGML_FA_GQA_MAX_NQ];
     const ggml_fp16_t * mrow[GGML_FA_GQA_MAX_NQ];
     float               P[GGML_FA_GQA_MAX_NQ][B];   // a block's scores, then its softmax weights
-#if defined(__AVX2__)
-    const bool scores_batched = k->type == GGML_TYPE_Q8_0 && k_vec_dot_type == GGML_TYPE_Q8_0 && DK % 32 == 0;
-#else
-    const bool scores_batched = false;
-#endif
     const float *       vrow[GGML_FA_GQA_MAX_NQ*B]; // [KV head][row] V in f32, nullptr where every query masks the row
 
     const int64_t n_items = (nek2/G)*n_chunks;
@@ -426,18 +368,16 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
 
                 // the next block's K and V parts of the item's KV heads (a quarter of each interleaved row for one of 4
                 // heads, which the hardware prefetcher follows poorly)
-                if (ggml_fa_gqa_ril_prefetch()) {
-                    const int64_t ie = std::min(ib + 2*B, ic1);
-                    const size_t  kb = G*ggml_row_size(k->type, DK), vb = G*ggml_row_size(v->type, DV);
-                    for (int64_t ic = ib + B; ic < ie; ++ic) {
-                        const char * kp = (const char *) k->data + ic*nbk1 + ik20*nbk2;
-                        const char * vp = (const char *) v->data + ic*nbv1 + ik20*nbv2;
-                        for (size_t o = 0; o < kb; o += 64) {
-                            _mm_prefetch(kp + o, _MM_HINT_T0);
-                        }
-                        for (size_t o = 0; o < vb; o += 64) {
-                            _mm_prefetch(vp + o, _MM_HINT_T0);
-                        }
+                const int64_t ie = std::min(ib + 2*B, ic1);
+                const size_t  kb = G*ggml_row_size(k->type, DK), vb = G*ggml_row_size(v->type, DV);
+                for (int64_t ic = ib + B; ic < ie; ++ic) {
+                    const char * kp = (const char *) k->data + ic*nbk1 + ik20*nbk2;
+                    const char * vp = (const char *) v->data + ic*nbv1 + ik20*nbv2;
+                    for (size_t o = 0; o < kb; o += 64) {
+                        _mm_prefetch(kp + o, _MM_HINT_T0);
+                    }
+                    for (size_t o = 0; o < vb; o += 64) {
+                        _mm_prefetch(vp + o, _MM_HINT_T0);
                     }
                 }
 
@@ -569,18 +509,6 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
         for (int64_t ib = ic0; ib < ic1; ib += B) {
             const int64_t nt = std::min(B, ic1 - ib);
 
-#if defined(__AVX2__)
-            // q8_0 K and query vectors: the block's scores of each KV head in one batch (masked ones are overwritten)
-            if (scores_batched) {
-                for (int64_t g = 0; g < G; ++g) {
-                    const char * krow[B];
-                    for (int64_t t = 0; t < nt; ++t) {
-                        krow[t] = (const char *) k->data + (ib + t)*nbk1 + (ik20 + g)*nbk2;
-                    }
-                    ggml_fa_gqa_scores_q8_0(krow, nt, Q_q + g*NQ*q_row, q_row, NQ, DK/32, &P[g*NQ][0], B);
-                }
-            }
-#endif
             for (int64_t t = 0; t < nt; ++t) {
                 const int64_t ic = ib + t;
                 // the item's KV heads in row order
@@ -595,11 +523,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
                             continue;
                         }
                         float sv;
-                        if (scores_batched) {
-                            sv = P[j][t];
-                        } else {
-                            kq_vec_dot(DK, &sv, 0, k_data, 0, Q_q + j*q_row, 0, 1);
-                        }
+                        kq_vec_dot(DK, &sv, 0, k_data, 0, Q_q + j*q_row, 0, 1);
                         sv = sv*scale;
                         if (logit_softcap != 0.0f) {
                             sv = logit_softcap*tanhf(sv);
@@ -762,8 +686,7 @@ static void ggml_compute_forward_flash_attn_ext_gqa(
 }
 
 // Paged K/V and cross-queue sync (ggml_flash_attn_ext_set_kv_stream, PAGES and SYNC): wait for the producer,
-// gather the logical rows into the end of the work buffer, run the contiguous path on them, then release. A mask
-// narrower than the K/V is widened there too (visible columns first).
+// gather the logical rows into the end of the work buffer, run the contiguous path on them, then release.
 static void ggml_compute_forward_flash_attn_ext_paged(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -784,13 +707,6 @@ static void ggml_compute_forward_flash_attn_ext_paged(
     d.src[GGML_FA_SRC_KVS]  = nullptr;
     d.src[GGML_FA_SRC_RING] = nullptr;
 
-    // the end of the work buffer: [K copy][V copy] when paged, then the widened mask (ggml_graph_plan reserves the space)
-    const ggml_tensor * mask = dst->src[3];
-    const int64_t n_kv_all = ggml_flash_attn_ext_n_kv(dst);
-    const int64_t col0     = ggml_flash_attn_ext_mask_col0(dst);
-    const size_t  size_m   = col0 > 0 ? (size_t) n_kv_all*mask->ne[1]*mask->ne[2]*mask->ne[3]*sizeof(ggml_fp16_t) : 0;
-    char * mbase = (char *) (((uintptr_t) params->wdata + params->wsize - size_m) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
-
     ggml_tensor kg;
     ggml_tensor vg;
     if (paged) {
@@ -806,7 +722,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
         const size_t row_v = ggml_row_size(v->type, v->ne[0]);
         const size_t size_k = n_kv*row_k*k->ne[2];
         const size_t size_v = n_kv*row_v*v->ne[2];
-        char * base = (char *) (((uintptr_t) mbase - size_k - size_v) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
+        char * base = (char *) (((uintptr_t) params->wdata + params->wsize - size_k - size_v) & ~(uintptr_t) (CACHE_LINE_SIZE - 1));
 
         kg = *k;
         vg = *v;
@@ -845,30 +761,6 @@ static void ggml_compute_forward_flash_attn_ext_paged(
         d.src[2] = &vg;
     } else if (sync) {
         ggml_barrier(params->threadpool);
-    }
-
-    ggml_tensor mg;
-    if (col0 > 0) {
-        mg = *mask;
-        mg.view_src = nullptr;
-        mg.ne[0] = n_kv_all;
-        mg.nb[1] = n_kv_all*sizeof(ggml_fp16_t);
-        mg.nb[2] = mg.nb[1]*mg.ne[1];
-        mg.nb[3] = mg.nb[2]*mg.ne[2];
-        mg.data  = mbase;
-        const int64_t n_rows = mask->ne[1]*mask->ne[2]*mask->ne[3];
-        for (int64_t r = params->ith; r < n_rows; r += params->nth) {
-            const int64_t i1 = r % mask->ne[1], i2 = (r / mask->ne[1]) % mask->ne[2], i3 = r / (mask->ne[1]*mask->ne[2]);
-            ggml_fp16_t * out = (ggml_fp16_t *) ((char *) mg.data + i1*mg.nb[1] + i2*mg.nb[2] + i3*mg.nb[3]);
-            const ggml_fp16_t zero = GGML_CPU_FP32_TO_FP16(0.0f);
-            for (int64_t j = 0; j < col0; ++j) {
-                out[j] = zero;
-            }
-            memcpy(out + col0, (const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2] + i3*mask->nb[3],
-                   mask->ne[0]*sizeof(ggml_fp16_t));
-        }
-        ggml_barrier(params->threadpool);
-        d.src[3] = &mg;
     }
 
     ggml_compute_forward_flash_attn_ext_prec(params, &d);

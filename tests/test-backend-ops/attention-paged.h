@@ -4,8 +4,7 @@
 // GGML_OP_FLASH_ATTN_EXT over paged K/V (ggml_flash_attn_ext_set_kv_stream): a pool laid out like the KV cache (all
 // heads of a token in one row) holds the logical pages in shuffled order next to unused pages; with ring_every > 0, every
 // ring_every-th logical page (starting with page 0) is in a ring instead, in reverse order behind an unused page (one
-// byte tensor, K rows then V rows, as llama's slots). The table is row 1 of the input, row 0 (the tags) is garbage. mask_cols > 0 gives a mask of the last mask_cols columns (the rest visible);
-// paged = false attends contiguous K/V of kv rows instead (no table).
+// byte tensor, K rows then V rows, as llama's slots). The table is row 1 of the input, row 0 (the tags) is garbage. paged = false attends contiguous K/V of kv rows instead (no table).
 struct test_flash_attn_ext_paged : public test_case {
     static constexpr int64_t page = 256;
     // page runs only above this many query tokens, as llama attaches them (llama_kv_stream::decode_max_tokens)
@@ -20,15 +19,11 @@ struct test_flash_attn_ext_paged : public test_case {
     const ggml_type type_V;
     const int ring_every;
     const bool shuffle; // pool pages in random order, else in logical order (the layout of a recency window)
-    const int64_t mask_cols;
     const bool paged;
     const bool derived; // their derived kq mask (cell positions, per-token visible ranges) instead of the f16 mask
 
     std::string vars() override {
         std::string res = VARS_TO_STR9(hs, nh, nr, kv, nb, type_K, type_V, ring_every, shuffle);
-        if (mask_cols) {
-            res += "," + VAR_TO_STR(mask_cols);
-        }
         if (!paged) {
             res += "," + VAR_TO_STR(paged);
         }
@@ -49,9 +44,9 @@ struct test_flash_attn_ext_paged : public test_case {
 
     test_flash_attn_ext_paged(int64_t hs = 256, int64_t nh = 4, int64_t nr = 6, int64_t kv = 1024, int64_t nb = 1,
             ggml_type type_K = GGML_TYPE_Q8_0, ggml_type type_V = GGML_TYPE_Q4_0, int ring_every = 0, bool shuffle = true,
-            int64_t mask_cols = 0, bool paged = true, bool derived = false)
+            bool paged = true, bool derived = false)
         : hs(hs), nh(nh), nr(nr), kv(kv), nb(nb), type_K(type_K), type_V(type_V), ring_every(ring_every), shuffle(shuffle),
-          mask_cols(mask_cols), paged(paged), derived(derived) {}
+          paged(paged), derived(derived) {}
 
     int64_t n_pages() const { return kv / page; }
     int64_t pool_rows() const { return (n_pages() + 3) * page; }
@@ -103,7 +98,7 @@ struct test_flash_attn_ext_paged : public test_case {
 
         ggml_tensor * m = nullptr;
         if (!derived) {
-            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, mask_cols ? mask_cols : kv, nb, 1, 1);
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
             ggml_set_name(m, "m");
         }
 
@@ -207,33 +202,25 @@ static void add_eval_cases_attention_paged(std::vector<std::unique_ptr<test_case
                 test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, nb, type_K, type_V, 3));
             }
         }
-        // narrow masks (the last mask_cols columns; llama's compact causal mask): paged and contiguous K/V, decode, row-tile
-        // and prefill shapes, aligned and unaligned widths, the start column at a chunked prefill part boundary (6144)
+        // contiguous K/V: decode, row-tile and prefill shapes
         for (int kv : { 1024, 8192, 32768, }) {
             for (int nb : { 1, 4, 8, 17, 96, 97, 512, }) {
                 if (kv == 32768 && nb > 96) {
                     continue;
                 }
-                for (int64_t cols : { (int64_t) GGML_PAD(nb + 255, 256), (int64_t) 300, }) {
-                    for (bool paged : { true, false, }) {
-                        test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, nb, type_K, type_V, paged ? 3 : 0, true, cols, paged));
-                    }
-                }
+                test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, nb, type_K, type_V, 0, true, false));
             }
-        }
-        for (bool paged : { true, false, }) {
-            test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 8192, 512, type_K, type_V, paged ? 3 : 0, true, 2048, paged));
         }
         // their derived kq mask (llama uses it for batches over 8 tokens): paged with ring pages and contiguous, the decode
         // kernel's row tiles and the chunked prefill (8192 keys: two parts of the 6144-key chunk)
         for (int kv : { 1024, 8192, }) {
             for (int nb : { 9, 17, 96, 97, 512, }) {
                 for (bool paged : { true, false, }) {
-                    test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, nb, type_K, type_V, paged ? 3 : 0, true, 0, paged, true));
+                    test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, nb, type_K, type_V, paged ? 3 : 0, true, paged, true));
                 }
             }
         }
-        test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 32768, 33, type_K, type_V, 3, true, 0, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 32768, 33, type_K, type_V, 3, true, true, true));
         for (int kv : { 256, 1024, 8192, 32768, }) {
             for (int nb : { 1, 2, 3, 4, 5, 6, 8, }) {
                 for (int ring_every : { 0, 1, 3, }) {
@@ -241,7 +228,7 @@ static void add_eval_cases_attention_paged(std::vector<std::unique_ptr<test_case
                 }
             }
         }
-        // GQA 8 (Qwen3.6, Qwen4: 16 query heads over 2 KV heads), paged K/V only: decode, ring pages, row tiles, narrow
+        // GQA 8 (Qwen3.6, Qwen4: 16 query heads over 2 KV heads), paged K/V only: decode, ring pages, row tiles
         // and derived masks
         for (int kv : { 256, 1024, 8192, 32768, }) {
             for (int nb : { 1, 2, 3, 4, 5, 6, 8, }) {
@@ -253,10 +240,7 @@ static void add_eval_cases_attention_paged(std::vector<std::unique_ptr<test_case
         for (int kv : { 1024, 8192, }) {
             for (int nb : { 9, 17, 33, 96, }) {
                 test_cases.emplace_back(new test_flash_attn_ext_paged(256, 2, 8, kv, nb, type_K, type_V, 3));
-                test_cases.emplace_back(new test_flash_attn_ext_paged(256, 2, 8, kv, nb, type_K, type_V, 3, true, 0, true, true));
-            }
-            for (int nb : { 1, 4, 8, 17, }) {
-                test_cases.emplace_back(new test_flash_attn_ext_paged(256, 2, 8, kv, nb, type_K, type_V, 3, true, 300, true));
+                test_cases.emplace_back(new test_flash_attn_ext_paged(256, 2, 8, kv, nb, type_K, type_V, 3, true, true, true));
             }
         }
     }

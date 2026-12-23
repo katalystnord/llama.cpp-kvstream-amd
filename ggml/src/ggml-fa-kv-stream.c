@@ -41,7 +41,7 @@ void ggml_flash_attn_ext_set_kv_stream(
         GGML_ASSERT(n_pages > 0 && n_pages <= input->ne[0]);
         GGML_ASSERT(page_size > 0);
         GGML_ASSERT(ring == NULL || (ring_v_offs >= 0 && (size_t) ring_v_offs < ggml_nbytes(ring)));
-        GGML_ASSERT(a->src[5] == NULL && !ggml_flash_attn_ext_has_indexed_bias(a)); // not combined with kv_rows or the indexed bias
+        GGML_ASSERT(a->src[5] == NULL && !ggml_flash_attn_ext_bias_is_indexed(a)); // not combined with kv_rows or the indexed bias
 
         const struct ggml_tensor * k    = a->src[1];
         const struct ggml_tensor * v    = a->src[2];
@@ -50,7 +50,7 @@ void ggml_flash_attn_ext_set_kv_stream(
         GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
         GGML_ASSERT(k->ne[1] % page_size == 0 && v->ne[1] == k->ne[1]);
         if (mask) {
-            GGML_ASSERT(mask->ne[0] <= (int64_t) n_pages*page_size);
+            GGML_ASSERT(mask->ne[0] == (int64_t) n_pages*page_size);
         }
         // the derived mask is attached after this (ggml_flash_attn_ext_add_kq_derived checks it against n_pages*page_size)
         GGML_ASSERT(a->src[GGML_FA_EXT_SRC_KQ_DERIVED_CELL_POS] == NULL);

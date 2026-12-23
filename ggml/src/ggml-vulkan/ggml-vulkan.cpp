@@ -20430,10 +20430,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
 
-                // kv-stream extensions the Vulkan shaders do not implement: paged K/V (page table), sync, and a mask that
-                // covers only the last columns. Accepting them computed contiguous attention over the pool (wrong
+                // kv-stream extensions the Vulkan shaders do not implement: paged K/V (page table) and sync. Accepting them computed contiguous attention over the pool (wrong
                 // results, test_flash_attn_ext_paged, 2026-11-27); decline so the scheduler runs them elsewhere.
-                if (op->src[GGML_FA_SRC_KVS] != nullptr || ggml_flash_attn_ext_mask_col0(op) != 0) {
+                if (op->src[GGML_FA_SRC_KVS] != nullptr) {
                     return false;
                 }
                 bool coopmat2 = device->coopmat2;

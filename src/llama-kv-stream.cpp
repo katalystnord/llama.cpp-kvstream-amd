@@ -1114,12 +1114,6 @@ void llama_kv_stream::splitter_main() {
 
     // LLAMA_KV_SPLIT_DEBUG: per 32 ubatches, the time the worker waited for Q and the time it attended, per ubatch
     const bool debug = getenv("LLAMA_KV_SPLIT_DEBUG") != nullptr;
-    // LLAMA_KV_SPLIT_NOOP, for measuring only: the CPU's part is skipped and empty, so the output is WRONG; the speed
-    // is the most the split could give at that share if the CPU part took no time
-    const bool noop = getenv("LLAMA_KV_SPLIT_NOOP") != nullptr;
-    if (noop) {
-        fprintf(stderr, "llama_kv_stream: LLAMA_KV_SPLIT_NOOP: the CPU's part is skipped, results are wrong (measuring only)\n");
-    }
     int64_t t_wait = 0, t_attend = 0, n_done = 0;
 
     const int32_t n_layer = (int32_t) layers.size();
@@ -1142,13 +1136,7 @@ void llama_kv_stream::splitter_main() {
                 return;
             }
             const int64_t t1 = ggml_time_us();
-            if (noop) {
-                // the CPU's part as if it took no time: empty (LSE -inf), so the merge keeps the GPU's part only
-                float * lse = split_lse + (size_t) ikv*decode_max_tokens*split_n_head;
-                std::fill(lse, lse + (size_t) job.n_tok*split_n_head, -INFINITY);
-            } else {
-                split_layer(ikv, job.n_rows, job.n_tok);
-            }
+            split_layer(ikv, job.n_rows, job.n_tok);
             flag_store(split_flags + n_layer + ikv, job.tag);
             // the wait for layer 0 includes the time between ubatches
             t_wait   += ikv > 0 ? t1 - t0 : 0;

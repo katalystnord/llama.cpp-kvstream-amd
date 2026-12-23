@@ -11,12 +11,8 @@
 // Contiguous (not paged) K/V: the paged decode kernel can also attend an ordinary KV cache, but it is not the tree's
 // decode kernel and its rounding differs, so a run without --kv-stream would not give the same greedy text as a build
 // without kv-stream. It is therefore opt-in for contiguous K/V: GGML_CUDA_PAGED_DECODE_CONTIGUOUS=1.
-// (GGML_CUDA_DISABLE_PAGED_DECODE, the old opt-out, is still honored.)
 static bool pd_disabled() {
     static const bool disabled = [] {
-        if (getenv("GGML_CUDA_DISABLE_PAGED_DECODE") != nullptr) {
-            return true;
-        }
         const char * e = getenv("GGML_CUDA_PAGED_DECODE_CONTIGUOUS");
         return !(e != nullptr && atoi(e) != 0);
     }();
@@ -147,7 +143,6 @@ struct pd_part {
     ggml_tensor v;
     ggml_tensor mask;
     ggml_tensor dst;
-    int         mask_start = 0; // the first column of the part its mask covers (the ones before are visible)
 
     pd_part(const ggml_tensor * fa, const char * k_base, const char * v_base, int64_t row0, int64_t col0, int64_t n_tok,
             float * out, float * lse) {
@@ -162,16 +157,12 @@ struct pd_part {
         k.data = (char *) k_base + row0*K->nb[1];
         v.data = (char *) v_base + row0*V->nb[1];
 
-        // the mask columns of the part; rows keep their stride. A narrow mask covers the columns from
-        // ggml_flash_attn_ext_mask_col0(fa): a part before them has none, the part across it starts its mask there.
-        const int64_t m0 = mask_ ? col0 - ggml_flash_attn_ext_mask_col0(fa) : 0;
-        const bool has_mask = mask_ && m0 + n_tok > 0;
-        if (has_mask) {
-            mask_start = (int) std::max<int64_t>(0, -m0);
+        // the mask columns of the part; rows keep their stride
+        if (mask_) {
             mask = *mask_;
             mask.view_src = nullptr;
-            mask.ne[0] = n_tok - mask_start;
-            mask.data = (char *) mask_->data + std::max<int64_t>(0, m0)*mask_->nb[0];
+            mask.ne[0] = n_tok;
+            mask.data = (char *) mask_->data + col0*mask_->nb[0];
         }
 
         dst = *fa;
@@ -179,7 +170,7 @@ struct pd_part {
         dst.src[GGML_FA_SRC_RING] = nullptr;
         dst.src[1] = &k;
         dst.src[2] = &v;
-        dst.src[3] = has_mask ? &mask : nullptr;
+        dst.src[3] = mask_ ? &mask : nullptr;
         dst.data = out;
         memset(dst.op_params + GGML_FA_PARAM_PAGE_SIZE, 0, sizeof(dst.op_params) - GGML_FA_PARAM_PAGE_SIZE*sizeof(int32_t));
         memcpy(dst.op_params + GGML_FA_PARAM_LSE, &lse, sizeof(lse));
@@ -358,16 +349,15 @@ void ggml_cuda_flash_attn_ext_paged_decode(ggml_backend_cuda_context & ctx, ggml
     }
 
     const dim3 grid(n_splits, n_heads, n_tiles);
-    const int     mask_col0 = (int) ggml_flash_attn_ext_mask_col0(dst);
     // the kernel indexes mask rows by K/V column; with the derived mask the packed one is not read
     const pd_derived der(dst);
     const bool use_mask = mask && !der.cell_pos;
-    const char * mask_data = use_mask ? (const char *) mask->data - (ptrdiff_t) mask_col0*sizeof(half) : nullptr;
+    const char * mask_data = use_mask ? (const char *) mask->data : nullptr;
     const int64_t mask_nb1 = use_mask ? mask->nb[1] : 0;
     const bool vq8 = V->type == GGML_TYPE_Q8_0; // Q8_0 V variant; Q4_0 V otherwise
     const bool kq4 = K->type == GGML_TYPE_Q4_0; // Q4_0 K variant (Q4_0 V only, pd_shapes_ok); Q8_0 K otherwise
 #define PD_ARGS (const char *) Q->data, Q->nb[1], Q->nb[2], kv_k, kv_v, sync, \
-        mask_data, mask_nb1, mask_col0, der.cell_pos, der.tok_lo, der.tok_hi, scale, n_kv, nb, n_chunks, chunks_per_split, \
+        mask_data, mask_nb1, der.cell_pos, der.tok_lo, der.tok_hi, scale, n_kv, nb, n_chunks, chunks_per_split, \
         O_part, ML_part, W
 #define PD_LAUNCH_SEL(M, MT, G) do { \
     if (kq4)      { pd_partial<M, true, MT, false, false, true,  G, true><<<grid, PD_NWARPS * 32, 0, stream>>>(PD_ARGS); } \
@@ -466,7 +456,7 @@ void ggml_cuda_flash_attn_ext_paged_prefill(ggml_backend_cuda_context & ctx, ggm
             (const char *) Q->data, Q->nb[1], Q->nb[2],
             (const char *) part.k.data, part.k.nb[1], part.k.nb[2],
             (const char *) part.v.data, part.v.nb[1], part.v.nb[2],
-            has_mask ? (const char *) part.mask.data : nullptr, has_mask ? part.mask.nb[1] : 0, part.mask_start,
+            has_mask ? (const char *) part.mask.data : nullptr, has_mask ? part.mask.nb[1] : 0,
             der.cell_pos ? der.cell_pos + col0 : nullptr, der.tok_lo, der.tok_hi,
             (float *) dst->data, acc_lse, first, (int) Q->ne[1], (int) n_tok, (int) Q->ne[2], (int) part.k.ne[2], scale);
         first = false;

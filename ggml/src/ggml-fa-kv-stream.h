@@ -84,13 +84,6 @@ static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
         ? ggml_flash_attn_ext_n_pages(t)*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
 }
 
-// a mask narrower than the K/V covers its last mask->ne[0] columns; the columns before this one are visible (0)
-// with kv_rows (src[5], ggml_flash_attn_ext_rows) the mask columns are the listed rows instead, never narrowed
-static inline int64_t ggml_flash_attn_ext_mask_col0(const struct ggml_tensor * t) {
-    const struct ggml_tensor * mask = t->src[3];
-    return mask && !t->src[5] ? ggml_flash_attn_ext_n_kv(t) - mask->ne[0] : 0;
-}
-
 // the page table of a paged GGML_OP_FLASH_ATTN_EXT, in the kv-stream input's data
 static inline const int32_t * ggml_flash_attn_ext_get_pages(const struct ggml_tensor * t) {
     const struct ggml_tensor * in = t->src[GGML_FA_SRC_KVS];

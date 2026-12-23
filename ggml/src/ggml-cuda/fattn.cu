@@ -1664,23 +1664,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
-#include "fattn-widen-mask.cuh" // kv-stream: a mask narrower than the K/V
-
-static size_t fattn_stock_alloc_size(int device, const ggml_tensor * dst);
-
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
-
-    // the paged kernels below read a narrow mask directly
-    if (ggml_flash_attn_ext_mask_col0(dst) > 0 &&
-            !ggml_cuda_fattn_paged_prefill_enabled(device, dst) && !ggml_cuda_fattn_paged_decode_enabled(device, dst)) {
-        fattn_widened w(dst);
-        return GGML_PAD(fattn_stock_alloc_size(device, &w.dst), 256) + w.size;
-    }
-    return fattn_stock_alloc_size(device, dst);
-}
-
-static size_t fattn_stock_alloc_size(int device, const ggml_tensor * dst) {
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -1818,15 +1803,6 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_flash_attn_ext_paged_decode(ctx, dst);
         return;
     }
-    if (ggml_flash_attn_ext_mask_col0(dst) > 0) {
-        GGML_ASSERT(!ggml_flash_attn_ext_is_paged(dst));
-        fattn_widened w(dst);
-        w.mask.data = (char *) dst->data + GGML_PAD(fattn_stock_alloc_size(ctx.device, &w.dst), 256);
-        ggml_cuda_fattn_widen_mask(dst->src[3], w.mask.ne[1]*w.mask.ne[2]*w.mask.ne[3], (half *) w.mask.data,
-            w.mask.ne[0], ggml_flash_attn_ext_mask_col0(dst), ctx.stream());
-        ggml_cuda_flash_attn_ext(ctx, &w.dst);
-        return;
-    }
     ggml_cuda_fattn_sync_wait(ctx, dst);
     if (ggml_cuda_flash_attn_ext_prefill_rdna4_applies(ggml_cuda_get_device(), dst)) {
         ggml_cuda_flash_attn_ext_prefill_rdna4(ctx, dst);
@@ -1907,10 +1883,6 @@ bool ggml_cuda_flash_attn_ext_writes_lse(int device, const ggml_tensor * dst) {
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
-    // the sparse K/V set reads the mask's columns as K/V rows
-    if (ggml_flash_attn_ext_mask_col0(dst) > 0 && ggml_get_op_params_i32(dst, 4) != 0) {
-        return false;
-    }
     // only the paged decode kernel merges a split part
     if (ggml_flash_attn_ext_get_split(dst)) {
         return ggml_cuda_fattn_paged_decode_enabled(device, dst);

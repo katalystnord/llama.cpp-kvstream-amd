@@ -10018,7 +10018,7 @@ void ggml_compute_forward_flash_attn_qsa(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    if (dst->src[GGML_FA_SRC_KVS] || ggml_flash_attn_ext_mask_col0(dst) > 0) {
+    if (dst->src[GGML_FA_SRC_KVS]) {
         ggml_compute_forward_flash_attn_ext_paged(params, dst);
         return;
     }
