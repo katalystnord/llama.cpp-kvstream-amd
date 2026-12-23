@@ -9,7 +9,6 @@ static void ggml_compute_forward_flash_attn_ext_prec(const ggml_compute_params *
 // once per query head (6 times for Qwen3.8). For few query rows (decode, drafts) over a long K/V; per-head paths
 // (one_chunk) read the same rows rk2 times. Partials per (row, query head, chunk) are merged at the end, which also
 // writes the LSE (ggml_flash_attn_ext_lse). The output accumulates in f32 for every V type.
-#define GGML_FA_GQA_MAX_NQ 64 // query vectors (query rows x query heads per KV head) a work item handles
 
 #if defined(__AVX2__) && defined(__FMA__)
 // exp of 8 floats. vec.h has only the 16-wide ggml_v_expf when AVX-512 is on, so widen with zeros there.

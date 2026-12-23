@@ -9694,8 +9694,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
-    // grouped-query decode: few query rows, query heads sharing a KV head, a long K/V
-    const bool use_gqa_path = !use_ref && neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 > 0 && neq2 % nek2 == 0 &&
+    // grouped-query decode: few query rows, query heads sharing a KV head, a long K/V; it reads the plain mask only, not
+    // kv_rows, the indexed bias or the derived mask (src 5 to 10)
+    bool plain_mask = true;
+    for (int i = 5; i <= GGML_FA_EXT_SRC_KQ_DERIVED_TOK_HI; ++i) {
+        plain_mask = plain_mask && dst->src[i] == nullptr;
+    }
+    const bool use_gqa_path = !use_ref && plain_mask && neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 > 0 && neq2 % nek2 == 0 &&
         neq2/nek2 > 1 && nev2 == nek2 && neq1*(neq2/nek2) <= GGML_FA_GQA_MAX_NQ && nek1 >= 512 &&
         q->type == GGML_TYPE_F32 && (v->type == GGML_TYPE_F32 || ggml_get_type_traits(v->type)->to_float);
     if (use_gqa_path) {
