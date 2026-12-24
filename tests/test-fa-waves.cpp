@@ -26,6 +26,7 @@
 static constexpr int64_t D    = 256;
 static constexpr int64_t PAGE = 256;
 static constexpr int     N_OPS = 2;
+static constexpr size_t  PINNED = 64u << 20;
 
 struct wave_case {
     ggml_type type_k;
@@ -47,8 +48,9 @@ static std::vector<uint8_t> quantize(ggml_type type, const std::vector<float> & 
 static std::atomic<uint32_t> & flag(uint32_t * p) { return *reinterpret_cast<std::atomic<uint32_t> *>(p); }
 
 // flags: ready[slots], consumed[slots]
+// pinned: host memory the copy engine may read (PINNED bytes), for the pages that stream; nullptr without a copy engine
 static bool check(const wave_case & c, ggml_backend_t be, const ggml_backend_copy_engine_i * iface, ggml_backend_copy_engine_t ce,
-        uint32_t * flags) {
+        uint32_t * flags, char * pinned) {
     std::mt19937 rng(c.nb + 1000*c.n_pages + c.type_k);
     std::normal_distribution<float> normal;
 
@@ -72,6 +74,21 @@ static bool check(const wave_case & c, ggml_backend_t be, const ggml_backend_cop
     }
     for (auto & e : q) {
         e = normal(rng);
+    }
+    const char * k_src[N_OPS], * v_src[N_OPS];
+    size_t used = 0;
+    const auto source = [&](const std::vector<uint8_t> & x) {
+        if (!pinned) {
+            return (const char *) x.data();
+        }
+        GGML_ASSERT(used + x.size() <= PINNED);
+        memcpy(pinned + used, x.data(), x.size());
+        used += GGML_PAD(x.size(), 256);
+        return (const char *) pinned + used - GGML_PAD(x.size(), 256);
+    };
+    for (int o = 0; o < N_OPS; ++o) {
+        k_src[o] = source(kq[o]);
+        v_src[o] = source(vq[o]);
     }
     std::vector<ggml_fp16_t> mask(c.nb*n_kv);
     for (int64_t i = 0; i < c.nb; ++i) {
@@ -211,8 +228,8 @@ static bool check(const wave_case & c, ggml_backend_t be, const ggml_backend_cop
                         const int64_t pos = (int64_t) s*c.wave_pages + i;
                         char * r = (char *) ring->data;
                         if (ce) {
-                            iface->copy_to_device(ce, r + pos*pk, kq[o].data() + p*pk, pk);
-                            iface->copy_to_device(ce, r + v_offs + pos*pv, vq[o].data() + p*pv, pv);
+                            iface->copy_to_device(ce, r + pos*pk, k_src[o] + p*pk, pk);
+                            iface->copy_to_device(ce, r + v_offs + pos*pv, v_src[o] + p*pv, pv);
                         } else {
                             memcpy(r + pos*pk, kq[o].data() + p*pk, pk);
                             memcpy(r + v_offs + pos*pv, vq[o].data() + p*pv, pv);
@@ -268,7 +285,8 @@ static bool check(const wave_case & c, ggml_backend_t be, const ggml_backend_cop
     return ok;
 }
 
-static int check_all(ggml_backend_t be, const ggml_backend_copy_engine_i * iface, ggml_backend_copy_engine_t ce, uint32_t * flags) {
+static int check_all(ggml_backend_t be, const ggml_backend_copy_engine_i * iface, ggml_backend_copy_engine_t ce, uint32_t * flags,
+        char * pinned) {
     printf("%s:\n", ggml_backend_name(be));
     int bad = 0;
     const ggml_type types[3][2] = { { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }, { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 } };
@@ -279,8 +297,8 @@ static int check_all(ggml_backend_t be, const ggml_backend_copy_engine_i * iface
                     continue; // no paged prefill for GQA 8
                 }
                 // many small waves, and a slot that holds everything; numbers that wrap
-                bad += !check({ t[0], t[1], gqa, nb, 29, 2, 4, nb == 3 ? UINT32_MAX - 6 : 5 }, be, iface, ce, flags);
-                bad += !check({ t[0], t[1], gqa, nb, 13, nb == 5 ? 16 : 5, 2, 0 }, be, iface, ce, flags);
+                bad += !check({ t[0], t[1], gqa, nb, 29, 2, 4, nb == 3 ? UINT32_MAX - 6 : 5 }, be, iface, ce, flags, pinned);
+                bad += !check({ t[0], t[1], gqa, nb, 13, nb == 5 ? 16 : 5, 2, 0 }, be, iface, ce, flags, pinned);
             }
         }
     }
@@ -288,12 +306,13 @@ static int check_all(ggml_backend_t be, const ggml_backend_copy_engine_i * iface
 }
 
 int main() {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     int bad = 0;
     {
         ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         ggml_backend_cpu_set_n_threads(cpu, 4);
         std::vector<uint32_t> flags(64);
-        bad += check_all(cpu, nullptr, nullptr, flags.data());
+        bad += check_all(cpu, nullptr, nullptr, flags.data(), nullptr);
         ggml_backend_free(cpu);
     }
 
@@ -308,7 +327,7 @@ int main() {
                 ggml_backend_t             gpu   = ggml_backend_dev_init(dev, nullptr);
                 ggml_backend_copy_engine_t ce    = iface->init(dev, 4);
                 uint32_t *                 flags = (uint32_t *) iface->alloc_shared(ce, 64*sizeof(uint32_t));
-                bad += check_all(gpu, iface, ce, flags);
+                bad += check_all(gpu, iface, ce, flags, (char *) iface->alloc_shared(ce, PINNED));
                 iface->free(ce);
                 ggml_backend_free(gpu);
                 break;
