@@ -5,11 +5,14 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <thread>
 
 static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(__i386__)
@@ -1536,4 +1539,51 @@ void llama_kv_stream::set_rows(int32_t ikv, bool is_v, uint32_t c0, uint32_t c1,
         }
         c += n;
     }
+}
+
+size_t llama_kv_stream_dev_free(ggml_backend_dev_t dev) {
+#ifdef __linux__
+    // amdgpu: what the card holds. HIP's own count shows a free at once, the card gives the memory back later
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (props.device_id) {
+        const auto read_size = [&](const char * name) {
+            unsigned long long v = 0;
+            const std::string path = std::string("/sys/bus/pci/devices/") + props.device_id + "/" + name;
+            if (FILE * f = fopen(path.c_str(), "r")) {
+                if (fscanf(f, "%llu", &v) != 1) {
+                    v = 0;
+                }
+                fclose(f);
+            }
+            return (size_t) v;
+        };
+        const size_t vram_total = read_size("mem_info_vram_total");
+        const size_t vram_used  = read_size("mem_info_vram_used");
+        if (vram_total > 0 && vram_used > 0) {
+            return vram_total - std::min(vram_total, vram_used);
+        }
+    }
+#endif
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    return free;
+}
+
+void llama_kv_stream_wait_freed(ggml_backend_dev_t dev, size_t free_before, size_t n_freed) {
+    static const int64_t max_us = [] { const char * e = getenv("LLAMA_KV_STREAM_FREE_WAIT"); return (e ? atoll(e) : 200)*1000; }();
+    if (max_us <= 0 || n_freed == 0) {
+        return;
+    }
+    // some slack: other processes use the device too, and the allocator rounds
+    const size_t  want = free_before + n_freed - n_freed/8;
+    const int64_t t0   = ggml_time_us();
+    size_t        free = llama_kv_stream_dev_free(dev);
+    while (free < want && ggml_time_us() - t0 < max_us) {
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        free = llama_kv_stream_dev_free(dev);
+    }
+    LLAMA_LOG_DEBUG("%s: %.0f MiB freed, %.0f MiB more reported free after %.1f ms\n", __func__, n_freed/1048576.0,
+            ((double) free - (double) free_before)/1048576.0, (ggml_time_us() - t0)/1000.0);
 }

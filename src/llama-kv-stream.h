@@ -210,6 +210,7 @@ public:
 
     // pool pages
     uint32_t n_pool() const { return n_slots; }
+    size_t   slots_size() const { return slots_buf ? ggml_backend_buffer_get_size(slots_buf.get()) : 0; }
 
     // pages each device slot holds
     uint32_t n_ring() const { return slots[0].k ? (uint32_t) (slots[0].k->ne[1]/page_size) : 0; }
@@ -448,3 +449,11 @@ private:
     int64_t  timeout_us = 30*1000*1000; // LLAMA_KV_STREAM_TIMEOUT, seconds
     uint32_t rotation     = 0;
 };
+
+// The driver can hand freed device memory back some milliseconds after the free returns (amdgpu, RX 9070: about 20 ms
+// per GiB). An allocation made before that takes new memory while the old is still held, so for a moment the device
+// holds both. Usage: read the free memory
+// (llama_kv_stream_dev_free) before the free, then wait until n_freed more bytes are reported, at most
+// LLAMA_KV_STREAM_FREE_WAIT ms (default 200, 0: do not wait).
+size_t llama_kv_stream_dev_free(ggml_backend_dev_t dev);
+void   llama_kv_stream_wait_freed(ggml_backend_dev_t dev, size_t free_before, size_t n_freed);

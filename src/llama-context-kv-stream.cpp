@@ -94,7 +94,22 @@ bool llama_context::switch_phase(bool decode, uint32_t n_tokens_next) {
         // the compute buffers only grow (ggml_gallocr_reserve_n) and the scheduler is reused (sched_new), so the decode
         // reserve alone keeps the prefill-sized buffers: release them so the decode reserve sizes them down and the
         // pool grows into what they held
+        // (a draft context has no stream of its own: wait on the device that holds the largest buffers)
+        ggml_backend_dev_t dev     = nullptr;
+        size_t             n_freed = 0;
+        for (auto & backend : backends) {
+            ggml_backend_dev_t dev_cur = ggml_backend_get_device(backend.get());
+            const size_t       size    = sched ? ggml_backend_sched_get_buffer_size(sched.get(), backend.get()) : 0;
+            if (ggml_backend_dev_type(dev_cur) != GGML_BACKEND_DEVICE_TYPE_CPU && size > n_freed) {
+                dev     = dev_cur;
+                n_freed = size;
+            }
+        }
+        const size_t free_before = dev ? llama_kv_stream_dev_free(dev) : 0;
         drop_compute_buffers();
+        if (dev) {
+            llama_kv_stream_wait_freed(dev, free_before, n_freed);
+        }
     }
     sched_reserve(true);
     if (decode && streams) {

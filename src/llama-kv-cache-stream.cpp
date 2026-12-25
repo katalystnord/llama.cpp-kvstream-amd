@@ -161,11 +161,17 @@ bool llama_kv_cache::resize_kv_stream(size_t resident_size, bool decode, uint32_
 
     // write the resident pages back and free the pool and the slots before allocating the new ones, so that the old
     // and new never coexist
+    const size_t free_before = llama_kv_stream_dev_free(stream->device());
+    size_t       n_freed     = stream->slots_size();
+    for (auto & [ctx, buf] : ctxs_bufs) {
+        n_freed += buf ? ggml_backend_buffer_get_size(buf.get()) : 0;
+    }
     stream->release_pool();
 
     for (auto & [ctx, buf] : ctxs_bufs) {
         buf.reset();
     }
+    llama_kv_stream_wait_freed(stream->device(), free_before, n_freed);
 
     const int64_t n_rows = (int64_t) n_slots*llama_kv_stream::page_size;
     const auto reshape = [&](int64_t rows) {
